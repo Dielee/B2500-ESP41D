@@ -1,0 +1,1151 @@
+# ===========================================================================
+#  HAME / Marstek B2500 (HMJ) - lokaler FC41D-Ersatz auf ESP32-C3
+#  Hersteller: HAME Energy (OEM), vertrieben als Marstek B2500
+#  Der ESP emuliert das Quectel-FC41D-Modul am UART des Batterie-Controllers.
+# ===========================================================================
+substitutions:
+  # entity_id-Schema wie hm2mqtt: hame_energy_<typ>_<mac> (abgeleitet aus dem Node-Namen).
+  # MAC = die vom Akku per BLE gemeldete Adptr-MAC (146393C65F34), Typ = hmj-2.
+  # Fuer ein anderes Geraet hier anpassen (bleibt pro Geraet fest -> name_add_mac_suffix aus).
+  device_name: "hame-energy-hmj-2-146393c65f34"
+  # HA bildet die entity_id aus dem friendly_name (has_entity_name) -> MAC MUSS hier rein,
+  # sonst fehlt sie in der entity_id. Slug ergibt: hame_energy_hmj_2_146393c65f34
+  friendly_name: "HAME Energy HMJ-2 146393C65F34"
+  # Geraetegeneration dieses Images: "true" = V2 (HMA/HMF/HMJ/HMK), V1-Steuerungen ausgeblendet.
+  # Fuer ein V1-Geraet (HMB) auf "false" setzen und neu flashen -> V1-Entities werden sichtbar.
+  v1_internal: "true"
+  # Lademodus-Option fuer md=0: V2 = "Simultaneous Charging/Discharging".
+  # Fuer ein V1-Geraet (HMB) auf "PV2 Passthrough" aendern.
+  charge_mode_0: "Simultaneous Charging/Discharging"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: false         # fester Name -> entity_ids matchen hm2mqtt (hame_energy_hmj_2_<mac>_...)
+  comment: "HAME / Marstek B2500 (HMJ) - lokale Steuerung, FC41D-Emulation"
+  project:
+    name: "hame.marstek-b2500-fc41d-bridge"
+    version: "1.0.0"
+  platformio_options:
+    build_flags:
+      - -DARDUINO_LOOP_STACK_SIZE=16384   # grosse UART-Lambda + API-Verschluesselung brauchen mehr Stack
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: arduino
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  output_power: 8.5dBm
+  power_save_mode: NONE
+  fast_connect: true
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  platform: esphome
+  password: !secret ota_password
+
+# Ein-Klick-Uebernahme in eine fremde ESPHome-Instanz ("Take control").
+# package_import_url auf dein oeffentliches Repo/Datei/Branch anpassen!
+# import_full_config: true -> Uebernehmer erhaelt die komplette, editierbare YAML
+# (Pins, v1_internal, charge_mode_0 anpassbar). Updates muessen dann manuell nachgezogen werden.
+dashboard_import:
+  package_import_url: github://Dielee/B2500-ESP41D/b2500-esp41d.yaml@main
+  import_full_config: true
+
+web_server:
+  port: 80
+
+logger:
+  baud_rate: 0
+  hardware_uart: USB_SERIAL_JTAG
+  level: INFO
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Berlin
+    on_time_sync:                     # sobald der ESP eine gueltige Zeit hat (und bei jedem Re-Sync)
+      - lambda: 'id(time_pending) = true;'
+    on_time:
+      - seconds: 0                    # taeglich 03:05 nachstellen (Drift, Sommer-/Winterzeit)
+        minutes: 5
+        hours: 3
+        then:
+          - lambda: 'id(time_pending) = true;'
+
+uart:
+  id: b2500_uart
+  tx_pin: GPIO21
+  rx_pin: GPIO20
+  baud_rate: 115200
+  rx_buffer_size: 2048
+
+globals:
+  - id: g_gen                          # erkannte Geraetegeneration: 2 = V2 (HMA/HMF/HMJ/HMK), 1 = V1 (HMB), 0 = unbekannt
+    type: int
+    restore_value: no
+    initial_value: '2'
+  - id: time_pending                  # true = Geraetezeit beim naechsten Moment setzen, in dem Host bereit ist
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Timer-Zustand (aus 0x13 gelesen); SET_TIMERS sendet immer alle 5 auf einmal
+  - id: t_en
+    type: "bool[5]"
+    restore_value: no
+  - id: t_sh
+    type: "uint8_t[5]"
+    restore_value: no
+  - id: t_sm
+    type: "uint8_t[5]"
+    restore_value: no
+  - id: t_eh
+    type: "uint8_t[5]"
+    restore_value: no
+  - id: t_em
+    type: "uint8_t[5]"
+    restore_value: no
+  - id: t_pw
+    type: "uint16_t[5]"
+    restore_value: no
+  - id: t_sync
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: t_known
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # MQTT-Steuerweg (ohne Flash): Topic wird aus dem AT+QMTSUB des Hosts gelernt
+  - id: mqtt_topic
+    type: std::string
+    restore_value: no
+  - id: mqtt_ready
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: http_url
+    type: std::string
+    restore_value: no
+  - id: http_body
+    type: std::string
+    restore_value: no
+
+# ---------------------------------------------------------------------------
+# Hilfs-Skripte (Frame: 73 <len> 23 <cmd> <payload> <xor>)
+# ---------------------------------------------------------------------------
+script:
+  - id: build_http_body
+    then:
+      - lambda: |-
+          const std::string &u = id(http_url);
+          if (u.find("getDateInfo") != std::string::npos) {
+            auto t = id(sntp_time).now();
+            if (!t.is_valid()) { id(http_body) = ""; return; }
+            char b[48];
+            snprintf(b, sizeof(b), "_%04d_%02d_%02d_%02d_%02d_%02d_04_0_0_0\n",
+                     t.year, t.month, t.day_of_month, t.hour, t.minute, t.second);
+            id(http_body) = b;
+          } else if (u.find("puterrinfo") != std::string::npos) { id(http_body) = "_1"; }
+          else { id(http_body) = "{\"code\":1,\"msg\":\"ok\"}"; }
+  - id: sync_device_time
+    then:
+      - lambda: |-
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) { ESP_LOGW("b2500_time", "Zeit noch nicht gueltig"); return; }
+          std::vector<uint8_t> f = {0x73, 13, 0x23, 0x14};
+          f.push_back((uint8_t)(t.year - 1900));
+          f.push_back((uint8_t)(t.month - 1));   // Geraet zaehlt Monate ab 0
+          f.push_back((uint8_t)t.day_of_month);
+          f.push_back((uint8_t)t.hour);
+          f.push_back((uint8_t)t.minute);
+          f.push_back((uint8_t)t.second);
+          f.push_back(0x00); f.push_back(0x00);  // tz-offset 0
+          uint8_t x = 0; for (auto v : f) x ^= v; f.push_back(x);
+          id(b2500_uart).write_array(f.data(), f.size());
+          id(time_pending) = false;
+          ESP_LOGI("b2500_time", "Geraetezeit gesetzt: %04d-%02d-%02d %02d:%02d:%02d",
+                   t.year, t.month, t.day_of_month, t.hour, t.minute, t.second);
+
+  - id: send_poll
+    parameters: { cmd_id: int }
+    then:
+      - lambda: |-
+          uint8_t f[6] = {0x73, 0x06, 0x23, (uint8_t)cmd_id, 0x01, 0x00};
+          uint8_t x = 0; for (int i = 0; i < 5; i++) x ^= f[i];
+          f[5] = x; id(b2500_uart).write_array(f, 6);
+
+  - id: send_byte
+    parameters: { cmd_id: int, b0: int }
+    then:
+      - lambda: |-
+          uint8_t f[6] = {0x73, 0x06, 0x23, (uint8_t)cmd_id, (uint8_t)b0, 0x00};
+          uint8_t x = 0; for (int i = 0; i < 5; i++) x ^= f[i];
+          f[5] = x; id(b2500_uart).write_array(f, 6);
+          ESP_LOGI("b2500_set", "cmd=0x%02x b0=%d", (uint8_t)cmd_id, b0);
+
+  - id: send_u16
+    parameters: { cmd_id: int, val: int }
+    then:
+      - lambda: |-
+          uint16_t v = (uint16_t)val;
+          uint8_t f[7] = {0x73, 0x07, 0x23, (uint8_t)cmd_id, (uint8_t)(v & 0xFF), (uint8_t)(v >> 8), 0x00};
+          uint8_t x = 0; for (int i = 0; i < 6; i++) x ^= f[i];
+          f[6] = x; id(b2500_uart).write_array(f, 7);
+          ESP_LOGI("b2500_set", "cmd=0x%02x u16=%d", (uint8_t)cmd_id, (int)v);
+
+  # MQTT-Nachricht an den Host zustellen (als waere sie vom Broker gekommen).
+  # Nutzt die No-Flash-Befehle cd=17/19/20 -> kein Flash-Verschleiss, aber nach Neustart verloren.
+  - id: send_mqtt
+    parameters: { payload: string }
+    then:
+      - lambda: |-
+          if (!id(mqtt_ready) || id(mqtt_topic).empty()) {
+            ESP_LOGW("b2500_mqtt", "MQTT noch nicht bereit, verworfen: %s", payload.c_str());
+            return;
+          }
+          char head[160];
+          snprintf(head, sizeof(head), "\r\n+QMTRECV: 0,0,\"%s\",%d,\"", id(mqtt_topic).c_str(), (int)payload.size());
+          std::string out = std::string(head) + payload + "\"\r\n";
+          id(b2500_uart).write_str(out.c_str());
+          ESP_LOGI("b2500_mqtt", "-> %s", payload.c_str());
+
+  # Timer setzen ohne Flash: cd=20,md=0,a1..a5 (an/aus), b1..b5 (Start H:M), e1..e5 (Ende H:M), v1..v5 (W)
+  - id: send_timers
+    then:
+      - lambda: |-
+          if (!id(t_known)) return;   // erst nach erstem Timer-Read senden
+          if (id(sw_use_flash).state) {
+            // BLE SET_TIMERS 0x12: alle 5 Timer je 7 Byte -> dauerhaft im Flash
+            std::vector<uint8_t> f = {0x73, 0x28, 0x23, 0x12};
+            for (int i = 0; i < 5; i++) {
+              f.push_back(id(t_en)[i] ? 1 : 0);
+              f.push_back(id(t_sh)[i]); f.push_back(id(t_sm)[i]);
+              f.push_back(id(t_eh)[i]); f.push_back(id(t_em)[i]);
+              uint16_t pw = id(t_pw)[i];
+              f.push_back((uint8_t)(pw & 0xFF)); f.push_back((uint8_t)(pw >> 8));
+            }
+            uint8_t x = 0; for (auto v : f) x ^= v; f.push_back(x);
+            id(b2500_uart).write_array(f.data(), f.size());
+            ESP_LOGI("b2500_set", "SET_TIMERS per BLE (Flash)");
+            return;
+          }
+          std::string p = "cd=20,md=0";
+          char buf[64];
+          for (int i = 0; i < 5; i++) {
+            snprintf(buf, sizeof(buf), ",a%d=%d,b%d=%d:%d,e%d=%d:%d,v%d=%d",
+                     i+1, id(t_en)[i] ? 1 : 0,
+                     i+1, id(t_sh)[i], id(t_sm)[i],
+                     i+1, id(t_eh)[i], id(t_em)[i],
+                     i+1, (int)id(t_pw)[i]);
+            p += buf;
+          }
+          id(send_mqtt)->execute(p);
+
+# ---------------------------------------------------------------------------
+# Eingaben / Steuerung (Namen wie tomquist/esphome-b2500)
+# ---------------------------------------------------------------------------
+datetime:
+  - platform: template
+    name: "Time Period 1 Start Time"
+    id: t1_start
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_sh)[0]=x.hour; id(t_sm)[0]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 1 End Time"
+    id: t1_end
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_eh)[0]=x.hour; id(t_em)[0]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 2 Start Time"
+    id: t2_start
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_sh)[1]=x.hour; id(t_sm)[1]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 2 End Time"
+    id: t2_end
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_eh)[1]=x.hour; id(t_em)[1]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 3 Start Time"
+    id: t3_start
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_sh)[2]=x.hour; id(t_sm)[2]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 3 End Time"
+    id: t3_end
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_eh)[2]=x.hour; id(t_em)[2]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 4 Start Time"
+    id: t4_start
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_sh)[3]=x.hour; id(t_sm)[3]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 4 End Time"
+    id: t4_end
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_eh)[3]=x.hour; id(t_em)[3]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 5 Start Time"
+    id: t5_start
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_sh)[4]=x.hour; id(t_sm)[4]=x.minute; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 5 End Time"
+    id: t5_end
+    type: time
+    optimistic: true
+    set_action:
+      - lambda: 'if (id(t_sync)) return; id(t_eh)[4]=x.hour; id(t_em)[4]=x.minute; id(send_timers)->execute();'
+
+number:
+  # --- Nur V1 (HMB): Entladeschwelle setzbar (0x0C). Bei V2 nur der Sensor "Battery Output Threshold". ---
+  - platform: template
+    name: "Discharge Threshold (V1)"
+    internal: ${v1_internal}
+    id: num_threshold_v1
+    min_value: 0
+    max_value: 800
+    step: 1
+    unit_of_measurement: "W"
+    device_class: power
+    optimistic: true
+    entity_category: config
+    set_action:
+      - lambda: |-
+          if (id(g_gen) == 1) id(send_u16)->execute(0x0C, (int) x);
+          else ESP_LOGW("b2500", "Entladeschwelle setzen nur bei V1 (HMB) wirksam, Geraet ist V%d", id(g_gen));
+
+  - platform: template
+    name: "Discharge Depth"             # CMD_SET_DOD (0x0B)
+    id: num_dod
+    min_value: 0
+    max_value: 100
+    step: 1
+    unit_of_measurement: "%"
+    optimistic: true
+    set_action:
+      - lambda: |-
+          if (id(sw_use_flash).state) id(send_byte)->execute(0x0B, (int) x);          // BLE, Flash
+          else id(send_mqtt)->execute("cd=19,md=" + to_string((int) x));              // MQTT, ohne Flash
+
+  - platform: template
+    name: "Time Period 1 Output Value"
+    id: t1_pow
+    min_value: 80
+    max_value: 800
+    step: 1
+    unit_of_measurement: "W"
+    device_class: power
+    optimistic: true
+    set_action:
+      - lambda: 'id(t_pw)[0]=(uint16_t)x; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 2 Output Value"
+    id: t2_pow
+    min_value: 80
+    max_value: 800
+    step: 1
+    unit_of_measurement: "W"
+    device_class: power
+    optimistic: true
+    set_action:
+      - lambda: 'id(t_pw)[1]=(uint16_t)x; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 3 Output Value"
+    id: t3_pow
+    min_value: 80
+    max_value: 800
+    step: 1
+    unit_of_measurement: "W"
+    device_class: power
+    optimistic: true
+    set_action:
+      - lambda: 'id(t_pw)[2]=(uint16_t)x; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 4 Output Value"
+    id: t4_pow
+    min_value: 80
+    max_value: 800
+    step: 1
+    unit_of_measurement: "W"
+    device_class: power
+    optimistic: true
+    set_action:
+      - lambda: 'id(t_pw)[3]=(uint16_t)x; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 5 Output Value"
+    id: t5_pow
+    min_value: 80
+    max_value: 800
+    step: 1
+    unit_of_measurement: "W"
+    device_class: power
+    optimistic: true
+    set_action:
+      - lambda: 'id(t_pw)[4]=(uint16_t)x; id(send_timers)->execute();'
+
+select:
+  - platform: template
+    name: "Charging Mode"               # CMD_LOAD_FIRST_ENABLED (0x0D), bit0
+    id: sel_charge_mode
+    optimistic: true
+    options:
+      - "Fully Charge Then Discharge"       # = LoadFirst (md=1)
+      - "${charge_mode_0}"                   # md=0: V2 Simultaneous / V1 PV2 Passthrough
+    set_action:
+      - lambda: |-
+          int md = (x == "Fully Charge Then Discharge") ? 1 : 0;   // nur dieser Modus -> md=1
+          if (id(sw_use_flash).state) id(send_byte)->execute(0x0D, md);              // BLE, Flash
+          else id(send_mqtt)->execute("cd=17,md=" + to_string(md));                  // MQTT, ohne Flash
+
+switch:
+  # --- Nur V1 (HMB): Ausgaenge einzeln schaltbar. Bei V2 ignoriert der Host 0x0E (nur Anzeige). ---
+  - platform: template
+    name: "Output 1 Enabled"            # V1: CMD_POWER_OUT (0x0E) Bit0
+    internal: ${v1_internal}
+    id: sw_out1
+    optimistic: true
+    entity_category: config
+    turn_on_action:
+      - lambda: |-
+          if (id(g_gen) == 1) id(send_byte)->execute(0x0E, 1 | (id(sw_out2).state ? 2 : 0));
+          else ESP_LOGW("b2500", "Output-Schalter nur bei V1 (HMB) wirksam, Geraet ist V%d", id(g_gen));
+    turn_off_action:
+      - lambda: |-
+          if (id(g_gen) == 1) id(send_byte)->execute(0x0E, 0 | (id(sw_out2).state ? 2 : 0));
+  - platform: template
+    name: "Output 2 Enabled"            # V1: CMD_POWER_OUT (0x0E) Bit1
+    internal: ${v1_internal}
+    id: sw_out2
+    optimistic: true
+    entity_category: config
+    turn_on_action:
+      - lambda: |-
+          if (id(g_gen) == 1) id(send_byte)->execute(0x0E, (id(sw_out1).state ? 1 : 0) | 2);
+          else ESP_LOGW("b2500", "Output-Schalter nur bei V1 (HMB) wirksam, Geraet ist V%d", id(g_gen));
+    turn_off_action:
+      - lambda: |-
+          if (id(g_gen) == 1) id(send_byte)->execute(0x0E, (id(sw_out1).state ? 1 : 0) | 0);
+
+  - platform: template
+    name: "Use Flash Commands"          # an: Timer/DoD/Charge Mode dauerhaft (BLE, Flash); aus: fluechtig (MQTT)
+    id: sw_use_flash
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    icon: mdi:flash
+
+  - platform: template
+    name: "Surplus Feed-in"             # CMD_SET_SURPLUS_FEED_IN (0x35)
+    id: sw_surplus
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(send_byte)->execute(0x35, 0);'   # 0 = an
+    turn_off_action:
+      - lambda: 'id(send_byte)->execute(0x35, 1);'   # 1 = aus
+
+  - platform: template
+    name: "Time Period 1 Enabled"
+    id: t1_en
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(t_en)[0]=true;  id(send_timers)->execute();'
+    turn_off_action:
+      - lambda: 'id(t_en)[0]=false; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 2 Enabled"
+    id: t2_en
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(t_en)[1]=true;  id(send_timers)->execute();'
+    turn_off_action:
+      - lambda: 'id(t_en)[1]=false; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 3 Enabled"
+    id: t3_en
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(t_en)[2]=true;  id(send_timers)->execute();'
+    turn_off_action:
+      - lambda: 'id(t_en)[2]=false; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 4 Enabled"
+    id: t4_en
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(t_en)[3]=true;  id(send_timers)->execute();'
+    turn_off_action:
+      - lambda: 'id(t_en)[3]=false; id(send_timers)->execute();'
+  - platform: template
+    name: "Time Period 5 Enabled"
+    id: t5_en
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(t_en)[4]=true;  id(send_timers)->execute();'
+    turn_off_action:
+      - lambda: 'id(t_en)[4]=false; id(send_timers)->execute();'
+
+button:
+  - platform: template
+    name: "Sync Time"                   # CMD_SET_DATETIME (0x14)
+    on_press:
+      - script.execute: sync_device_time
+
+
+# ---------------------------------------------------------------------------
+# Sensoren (nur lesend; Namen wie tomquist/esphome-b2500)
+# ---------------------------------------------------------------------------
+sensor:
+  - platform: template
+    name: "Battery Output Threshold"   # @19, bei V2/HMJ nur lesbar: aktueller Ausgangs-Sollwert (Ausgang 1+2)
+    id: b2500_output_threshold
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: uptime
+    name: "ESP Uptime"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    id: esp_wifi_rssi
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: copy                     # RSSI -> Prozent (-100 dBm = 0 %, -50 dBm = 100 %)
+    source_id: esp_wifi_rssi
+    name: "WiFi Signal Quality"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - lambda: 'return std::min(std::max(2.0f * (x + 100.0f), 0.0f), 100.0f);'
+  - platform: template
+    name: "Battery Percentage"
+    id: b2500_soc
+    unit_of_measurement: "%"
+    device_class: battery
+    accuracy_decimals: 1
+  - platform: template
+    name: "Calibration Charge"
+    id: cal_charge
+    unit_of_measurement: "mAh"
+    device_class: energy_storage
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Calibration Discharge"
+    id: cal_discharge
+    unit_of_measurement: "mAh"
+    device_class: energy_storage
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Battery Capacity"
+    id: b2500_remaining_cap
+    unit_of_measurement: "Wh"
+    device_class: energy_storage
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Smart Meter Power Phase 1"
+    id: ct_p1
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Smart Meter Power Phase 2"
+    id: ct_p2
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Smart Meter Power Phase 3"
+    id: ct_p3
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Smart Meter Grid Power"
+    id: ct_grid
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Smart Meter Total Output"
+    id: ct_total_out
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Input 1 Power"
+    id: b2500_p1
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Input 2 Power"
+    id: b2500_p2
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Total Input Power"
+    id: b2500_pv_total
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Output 1 Power"
+    id: b2500_out1_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Output 2 Power"
+    id: b2500_out2_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Total Output Power"
+    id: b2500_out_total
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    name: "Temperature Min"
+    id: b2500_t_low
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+  - platform: template
+    name: "Temperature Max"
+    id: b2500_t_high
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+  - platform: template
+    name: "Daily Battery Charging"      # @40, Energie in die Batterie
+    id: b2500_daily_bat_charge
+    unit_of_measurement: "Wh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    name: "Daily Battery Discharging"   # @44, Energie aus der Batterie
+    id: b2500_daily_bat_discharge
+    unit_of_measurement: "Wh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    name: "Daily PV Charging"            # @48, PV-Eingangsenergie
+    id: b2500_daily_load_charge
+    unit_of_measurement: "Wh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    name: "Daily Micro Reverse Output Power"   # @52, Energie an den Wechselrichter (hm2mqtt: it)
+    id: b2500_daily_load_discharge
+    unit_of_measurement: "Wh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    name: "Min Cell Voltage Host"
+    id: b2500_cell_min
+    unit_of_measurement: "V"
+    device_class: voltage
+    accuracy_decimals: 3
+  - platform: template
+    name: "Max Cell Voltage Host"
+    id: b2500_cell_max
+    unit_of_measurement: "V"
+    device_class: voltage
+    accuracy_decimals: 3
+  - platform: template
+    name: "Cell Voltage Difference Host"
+    id: b2500_cell_delta
+    unit_of_measurement: "mV"
+    accuracy_decimals: 0
+  - { platform: template, name: "Cell Voltage Host 1",  id: b2500_cell_1,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 2",  id: b2500_cell_2,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 3",  id: b2500_cell_3,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 4",  id: b2500_cell_4,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 5",  id: b2500_cell_5,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 6",  id: b2500_cell_6,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 7",  id: b2500_cell_7,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 8",  id: b2500_cell_8,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 9",  id: b2500_cell_9,  unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 10", id: b2500_cell_10, unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 11", id: b2500_cell_11, unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 12", id: b2500_cell_12, unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 13", id: b2500_cell_13, unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+  - { platform: template, name: "Cell Voltage Host 14", id: b2500_cell_14, unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
+
+binary_sensor:
+  - platform: template
+    name: "Input 1 Charging"
+    id: b2500_in1_active
+  - platform: template
+    name: "Input 2 Charging"
+    id: b2500_in2_active
+  - platform: template
+    name: "Input 1 Pass Through"
+    id: b2500_in1_pass
+  - platform: template
+    name: "Input 2 Pass Through"
+    id: b2500_in2_pass
+  - platform: template
+    name: "Output 1 Active"
+    id: b2500_out1_active
+  - platform: template
+    name: "Output 2 Active"
+    id: b2500_out2_active
+  - platform: template
+    name: "Smart Meter Enabled"
+    id: b2500_adaptive_mode
+  - platform: template
+    name: "CT Connected"
+    id: b2500_smartmeter_connected
+
+debug:
+  update_interval: 60s
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "ESP Reset Reason"
+  - platform: template
+    name: "Device Type"
+    id: b2500_dev_type
+  - platform: template
+    name: "Device ID"
+    id: b2500_dev_id
+  - platform: template
+    name: "Device MAC Address"
+    id: b2500_dev_mac
+  - platform: template
+    name: "Device Firmware Version"
+    id: b2500_fw_version
+  - platform: template
+    name: "Device Generation"
+    id: b2500_generation
+  - platform: template
+    name: "Firmware Compatibility"
+    id: b2500_fw_compat
+  - platform: template
+    name: "Scene"
+    id: b2500_scene
+  - platform: template
+    name: "Device Time"
+    id: b2500_dev_time
+  - platform: template
+    name: "Timer Info"
+    id: b2500_timers
+
+# ---------------------------------------------------------------------------
+# Hauptschleife: FC41D-/App-Emulation + Frame-Verarbeitung
+# ---------------------------------------------------------------------------
+interval:
+  - interval: 2ms
+    then:
+      - lambda: |-
+          static std::string line;
+          static int cert_remaining = 0;
+          static uint32_t cert_deadline = 0;
+          static bool ble_ready = false;
+          static bool ble_connected = false;
+          static uint32_t last_poll = 0;
+          static int poll_n = 0;
+
+          auto send_reply = [&](const char* msg) {
+            ESP_LOGD("b2500_tx", "%s", msg);
+            id(b2500_uart).write_str(msg);
+          };
+          static std::vector<std::pair<uint32_t,std::string>> pend2;
+          auto defer = [&](const std::string &m, uint32_t dly){ pend2.push_back({millis()+dly, m}); };
+          for (size_t i=0;i<pend2.size();) { if ((int32_t)(millis()-pend2[i].first)>=0){ send_reply(pend2[i].second.c_str()); pend2.erase(pend2.begin()+i);} else ++i; }
+          // Parse the calibration report (cd=21 -> "...cf=<mA*s>,df=<mA*s>...") into mAh sensors.
+          auto kv_int = [](const std::string &p, const char* key, bool &ok) -> long {
+            std::string k = std::string(key) + "=";
+            size_t at = p.find(k);
+            if (at == std::string::npos) { ok = false; return 0; }
+            ok = true; return atol(p.c_str() + at + k.size());
+          };
+          auto parse_cal = [&](const std::string &p) {
+            // Calibration report (cd=21): "...cf=<mA*s>,df=<mA*s>..."
+            if (p.find("cf=") != std::string::npos) {
+              bool a,b;
+              long cf = kv_int(p,"cf",a), df = kv_int(p,"df",b);
+              if (a) id(cal_charge).publish_state((float)(cf/3600.0));
+              if (b) id(cal_discharge).publish_state((float)(df/3600.0));
+              ESP_LOGD("b2500_cal", "%s", p.c_str());
+              return;
+            }
+            // CT / smart-meter report (cd=28): "...c0=,c1=,c2=,cp=,op=,ct_dev=..."
+            if (p.find("ct_dev=") != std::string::npos || p.find("cp=") != std::string::npos) {
+              bool a;
+              long v;
+              v = kv_int(p,"c0",a); if (a) id(ct_p1).publish_state((float)v);
+              v = kv_int(p,"c1",a); if (a) id(ct_p2).publish_state((float)v);
+              v = kv_int(p,"c2",a); if (a) id(ct_p3).publish_state((float)v);
+              v = kv_int(p,"cp",a); if (a) id(ct_grid).publish_state((float)v);
+              v = kv_int(p,"op",a); if (a) id(ct_total_out).publish_state((float)v);
+              ESP_LOGD("b2500_ct", "%s", p.c_str());
+              return;
+            }
+          };
+          // MQTT poll: calibration (cd=21) + CT/smart-meter probe (cd=28).
+          static uint32_t last_cal = 0; static int mq_i = 0;
+          if (id(mqtt_ready) && millis()-last_cal > 30000) {
+            last_cal=millis();
+            const char* mc[2] = {"cd=21","cd=28"};
+            id(send_mqtt)->execute(mc[mq_i++ % 2]);
+          }
+
+
+          if (cert_remaining > 0 && millis() > cert_deadline) { cert_remaining = 0; }
+
+          // Geraetezeit setzen, sobald Zeit gueltig UND Host bereit (nicht waehrend Zertifikat-Upload)
+          if (id(time_pending) && ble_connected && cert_remaining == 0 && id(sntp_time).now().is_valid()) {
+            id(sync_device_time)->execute();
+          }
+
+          // Topic unbekannt (z.B. nach ESP-Neustart): Host zum MQTT-Reconnect bewegen -> er sendet QMTSUB
+          static uint32_t last_mqtt_kick = 0;
+          if (ble_ready && !id(mqtt_ready) && cert_remaining == 0 && millis() - last_mqtt_kick > 30000) {
+            last_mqtt_kick = millis();
+            send_reply("\r\n+QMTSTAT: 0,1\r\n");
+          }
+
+          if (ble_ready && cert_remaining == 0) {
+            if (!ble_connected) {
+              if (millis() - last_poll > 5000) {
+                last_poll = millis();
+                ble_connected = true; poll_n = 0;
+                send_reply("\r\n+QBLESTAT:CONNECTED\r\n");
+              }
+            } else {
+              // Runtime (0x03) carries PV in/out power -> poll as fast as possible.
+              static uint32_t last_fast = 0; static uint32_t last_slow = 0;
+              if (millis() - last_fast > 1000) {
+                last_fast = millis();
+                id(send_poll)->execute(0x03);
+              }
+              // Cell / timer / device info are uncritical -> poll rarely, round-robin.
+              if (millis() - last_slow > 30000) {
+                last_slow = millis();
+                poll_n++;
+                uint8_t cmd = 0x04;
+                int slot = poll_n % 3;
+                if (slot == 1) cmd = 0x0f;
+                else if (slot == 2) cmd = 0x13;
+                id(send_poll)->execute(cmd);
+              }
+            }
+          }
+
+          while (id(b2500_uart).available()) {
+            uint8_t c;
+            id(b2500_uart).read_byte(&c);
+
+            static int cap_rem = 0; static int cap_kind = 0; static std::string cap_buf;
+            if (cap_rem > 0) {
+              cap_buf.push_back((char)c); cap_rem--;
+              if (cap_rem == 0) {
+                if (cap_kind==1) { parse_cal(cap_buf); send_reply("\r\nOK\r\n"); defer("\r\n+QMTPUB: 0,0,0\r\n", 250); }
+                else { id(build_http_body)->execute(); char r[64]; snprintf(r,sizeof(r),"\r\n+QHTTPPOST: 0,200,%d\r\n",(int)id(http_body).size()); send_reply("\r\nOK\r\n"); defer(r,150); }
+              }
+              continue;
+            }
+            if (cert_remaining > 0) {
+              cert_remaining--;
+              if (cert_remaining == 0) send_reply("\r\nOK\r\n");
+              continue;
+            }
+
+            if (c != '\n') { line.push_back((char)c); continue; }
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) { line.clear(); continue; }
+            ESP_LOGD("b2500_rx", "%s", line.c_str());
+
+            if (line.rfind("AT+QSSLCERT=", 0) == 0) {
+              int commas = 0; for (char ch : line) if (ch == ',') commas++;
+              size_t lc = line.rfind(',');
+              int last_val = (lc != std::string::npos) ? atoi(line.substr(lc + 1).c_str()) : 0;
+              if (commas >= 2 && last_val > 0) {
+                cert_remaining = last_val; cert_deadline = millis() + 800;
+                send_reply("\r\nCONNECT\r\n");
+              } else {
+                send_reply("\r\nOK\r\n");
+              }
+            } else if (line.rfind("AT", 0) == 0) {
+              if (!ble_ready) { ble_ready = true; last_poll = millis(); }   // Host laeuft schon -> Polls starten
+              if (line.find("AT+QVERSION") != std::string::npos)             send_reply("\r\nFC41D_LOCAL_ESP32\r\nOK\r\n");
+              else if (line.find("AT+QSSLCERT?") != std::string::npos)       send_reply("\r\n+QSSLCERT: \"CA\",2,1208\r\nOK\r\n");
+              else if (line.find("AT+QBLEADDR?") != std::string::npos)       {
+                // eigene (eindeutige) MAC melden -> Host traegt sie als Geraete-MAC ein
+                std::string m = get_mac_address_pretty();
+                send_reply(("\r\n+QBLEADDR:" + m + "\r\nOK\r\n").c_str());
+              }
+              else if (line.find("AT+QBLEADVSTART") != std::string::npos)  { ble_ready = true; ble_connected = false; last_poll = millis(); send_reply("\r\nOK\r\n"); }
+              else if (line.find("AT+QSTAST") != std::string::npos)        { ble_ready = true; send_reply("\r\n+QSTAST:STATION_UP\r\nOK\r\n"); }
+              else if (line.find("AT+QGETIP") != std::string::npos)          send_reply("\r\n+QGETIP:ip:192.168.1.50,gate:192.168.1.1,mask:255.255.255.0,dns:192.168.1.1\r\nOK\r\n");
+              else if (line.find("AT+QIOPEN=") != std::string::npos) {
+                int cid = atoi(line.substr(10).c_str());
+                char r[48]; snprintf(r, sizeof(r), "\r\nOK\r\n\r\n+QIOPEN: %d,0\r\n", cid);
+                send_reply(r);
+              }
+              else if (line.find("AT+QHTTPCFG=\"url\"") != std::string::npos) {
+                size_t q1 = line.find('"', 18), q2 = (q1==std::string::npos)?q1:line.rfind('"');
+                if (q2!=std::string::npos && q2>q1) id(http_url)=line.substr(q1+1,q2-q1-1);
+                send_reply("\r\nOK\r\n");
+              }
+              else if (line.find("AT+QHTTPGET") != std::string::npos) {
+                id(build_http_body)->execute(); send_reply("\r\nOK\r\n");
+                char r[64]; snprintf(r,sizeof(r), id(http_body).empty()?"\r\n+QHTTPGET: 0,404,0\r\n":"\r\n+QHTTPGET: 0,200,%d\r\n",(int)id(http_body).size());
+                defer(r,150);
+              }
+              else if (line.find("AT+QHTTPPOST=") != std::string::npos) {
+                cap_rem=atoi(line.substr(13).c_str()); cap_kind=0; cap_buf="";
+                if (cap_rem<=0){cap_rem=0; send_reply("\r\nOK\r\n\r\n+QHTTPPOST: 0,200,0\r\n");} else send_reply("\r\nCONNECT\r\n");
+              }
+              else if (line.find("AT+QHTTPREAD") != std::string::npos) { defer("\r\n"+id(http_body)+"\r\n+QHTTPREAD: 0\r\n",120); }
+              else if (line.find("AT+QISEND=") != std::string::npos)         send_reply("\r\nOK\r\n\r\n+QISEND: 0\r\n");
+              else if (line.find("AT+QMTOPEN=") != std::string::npos)       { send_reply("\r\nOK\r\n"); defer("\r\n+QMTOPEN: 0,0\r\n",400); }
+              else if (line.find("AT+QMTCONN=") != std::string::npos)       { send_reply("\r\nOK\r\n"); defer("\r\n+QMTCONN: 0,0,0\r\n",400); }
+              else if (line.find("AT+QMTSUB=") != std::string::npos) {
+                size_t q1 = line.find('"'), q2 = (q1 == std::string::npos) ? q1 : line.find('"', q1 + 1);
+                if (q2 != std::string::npos) {
+                  id(mqtt_topic) = line.substr(q1 + 1, q2 - q1 - 1);
+                  id(mqtt_ready) = true;
+                  ESP_LOGI("b2500_mqtt", "Steuer-Topic: %s", id(mqtt_topic).c_str());
+                }
+                send_reply("\r\nOK\r\n"); defer("\r\n+QMTSUB: 0,1,0,0\r\n",400);
+              }
+              else if (line.find("AT+QMTPUB=") != std::string::npos) {
+                int nq=0; for(char ch:line) if(ch=='"') nq++;
+                if (nq>=4) {
+                  size_t p2=line.rfind('"'); size_t p1=line.rfind('"',p2-1);
+                  parse_cal(line.substr(p1+1,p2-p1-1));
+                  send_reply("\r\nOK\r\n"); defer("\r\n+QMTPUB: 0,0,0\r\n",250);
+                } else {
+                  size_t lc=line.rfind(','); cap_rem=atoi(line.substr(lc+1).c_str()); cap_kind=1; cap_buf="";
+                  if (cap_rem<=0){cap_rem=0; send_reply("\r\nOK\r\n"); defer("\r\n+QMTPUB: 0,0,0\r\n",250);} else send_reply("\r\n> ");
+                }
+              }
+              else if (line.find("AT+QGETWIFISTATE") != std::string::npos)   send_reply("\r\n+QGETWIFISTATE:ssid=B2500LOCAL,rssi=-50,channel=6,cipher_type=WPA2\r\nOK\r\n");
+              else if (line.find("AT+QGETMQTTSTATE") != std::string::npos)   send_reply("\r\n+QGETMQTTSTATE: 1\r\nOK\r\n");
+              else                                                          send_reply("\r\nOK\r\n");
+
+              const std::string prefix = "AT+QBLEGATTSNTFY=ff02,";
+              if (line.rfind(prefix, 0) == 0) {
+                std::string rest = line.substr(prefix.length());
+                // ---------- Cell Info: "soc_t1_t2_c1_..._c14" (Text, OHNE Längenfeld) ----------
+                if (rest.find(',') == std::string::npos && std::count(rest.begin(), rest.end(), '_') >= 13) {
+                  std::vector<int> vals; size_t pos = 0;
+                  while (pos <= rest.size()) {
+                    size_t nx = rest.find('_', pos);
+                    std::string tok = rest.substr(pos, nx == std::string::npos ? std::string::npos : nx - pos);
+                    if (!tok.empty()) vals.push_back(atoi(tok.c_str()));
+                    if (nx == std::string::npos) break;
+                    pos = nx + 1;
+                  }
+                  // vals: [0]=soc %, [1]=temp1, [2]=temp2, [3..]=Zellspannungen mV
+                  if (vals.size() >= 4) {
+                    int ncells = (int)vals.size() - 3;
+                    int vmin = 100000, vmax = 0;
+                    sensor::Sensor* cs[14] = {id(b2500_cell_1),id(b2500_cell_2),id(b2500_cell_3),id(b2500_cell_4),
+                      id(b2500_cell_5),id(b2500_cell_6),id(b2500_cell_7),id(b2500_cell_8),id(b2500_cell_9),
+                      id(b2500_cell_10),id(b2500_cell_11),id(b2500_cell_12),id(b2500_cell_13),id(b2500_cell_14)};
+                    for (int i = 0; i < ncells && i < 14; i++) {
+                      int mv = vals[i + 3];
+                      cs[i]->publish_state(mv / 1000.0f);
+                      if (mv < vmin) vmin = mv;
+                      if (mv > vmax) vmax = mv;
+                    }
+                    id(b2500_cell_min).publish_state(vmin / 1000.0f);
+                    id(b2500_cell_max).publish_state(vmax / 1000.0f);
+                    id(b2500_cell_delta).publish_state(vmax - vmin);
+                    ESP_LOGI("b2500_cell", "soc=%d T=%d/%d cells=%d min=%dmV max=%dmV",
+                             vals[0], vals[1], vals[2], ncells, vmin, vmax);
+                  }
+                  line.clear(); continue;
+                }
+                size_t c2 = line.find(',', prefix.length());
+                if (c2 != std::string::npos) {
+                  std::string hex = line.substr(c2 + 1);
+                  std::vector<uint8_t> b;
+                  for (size_t i = 0; i + 1 < hex.length(); i += 2)
+                    b.push_back((uint8_t)strtol(hex.substr(i, 2).c_str(), nullptr, 16));
+
+                  std::string ascii;
+                  for (auto ch : b) ascii += (ch >= 32 && ch < 127) ? (char)ch : '.';
+                  uint8_t cmd = (b.size() > 3) ? b[3] : 0;
+                  ESP_LOGD("b2500_dump", "cmd=0x%02x len=%u ascii=[%s]", cmd, (unsigned)b.size(), ascii.c_str());
+
+                  if (b.size() < 6 || b[0] != 0x73 || b[2] != 0x23) { line.clear(); continue; }
+                  auto u16 = [&](size_t i) -> uint16_t { return (uint16_t)b[i] | ((uint16_t)b[i+1] << 8); };
+                  auto s16 = [&](size_t i) -> int16_t  { return (int16_t)((uint16_t)b[i] | ((uint16_t)b[i+1] << 8)); };
+                  auto u32 = [&](size_t i) -> uint32_t { return (uint32_t)b[i] | ((uint32_t)b[i+1]<<8) | ((uint32_t)b[i+2]<<16) | ((uint32_t)b[i+3]<<24); };
+
+                  // ---------- 0x03 Runtime-Info ----------
+                  if (cmd == 0x03 && b.size() >= 56) {
+                    id(b2500_in1_active).publish_state(b[4] & 0x01);
+                    id(b2500_in2_active).publish_state(b[5] & 0x01);
+                    id(b2500_in1_pass).publish_state(b[4] & 0x02);   // Bit1 = Passthrough
+                    id(b2500_in2_pass).publish_state(b[5] & 0x02);
+                    id(b2500_p1).publish_state(u16(6));
+                    id(b2500_p2).publish_state(u16(8));
+                    id(b2500_pv_total).publish_state(u16(6) + u16(8));
+                    id(b2500_soc).publish_state(u16(10) / 10.0f);   // Rohwert in 0,1 % (wie tomquist)
+                    id(sel_charge_mode).publish_state((b[13] & 0x01) ? "Fully Charge Then Discharge" : "${charge_mode_0}");
+                    id(sw_out1).publish_state(b[14] & 0x01);           // Anzeige Ausgang-Freigabe (V1 schaltbar)
+                    id(sw_out2).publish_state((b[14] >> 1) & 0x01);
+                    id(b2500_out1_active).publish_state(b[16] != 0);
+                    id(b2500_out2_active).publish_state(b[17] != 0);
+                    id(num_dod).publish_state(b[18]);
+                    id(b2500_output_threshold).publish_state(u16(19));
+                    const char* sc = (b[21]==0?"Day":b[21]==1?"Night":b[21]==2?"Dusk/Dawn":"Unknown");
+                    id(b2500_scene).publish_state(sc);
+                    id(b2500_remaining_cap).publish_state(u16(22));
+                    id(b2500_out1_power).publish_state(u16(24));
+                    id(b2500_out2_power).publish_state(u16(26));
+                    id(b2500_out_total).publish_state(u16(24) + u16(26));
+                    char tbuf[6]; snprintf(tbuf, sizeof(tbuf), "%02d:%02d", b[31], b[32]);
+                    id(b2500_dev_time).publish_state(tbuf);
+                    id(b2500_t_low).publish_state(s16(33));
+                    id(b2500_t_high).publish_state(s16(35));
+                    if (b.size() >= 56) {
+                      id(b2500_daily_bat_charge).publish_state(u32(40));
+                      id(b2500_daily_bat_discharge).publish_state(u32(44));
+                      id(b2500_daily_load_charge).publish_state(u32(48));
+                      id(b2500_daily_load_discharge).publish_state(u32(52));
+                    }
+                    if (b.size() > 59 && b[59] != 0xff)
+                      id(sw_surplus).publish_state(b[59] == 0);
+                    ESP_LOGI("b2500_data",
+                      "SoC=%.1f%% Cap=%uWh | PV=%u+%uW | Out=%u+%uW (Thr %uW) | Scene=%s | T=%d/%dC | %s",
+                      u16(10) / 10.0f, u16(22), u16(6), u16(8), u16(24), u16(26), u16(19), sc, s16(33), s16(35), tbuf);
+                  }
+
+                  // ---------- 0x04 Device Info (Text) ----------
+                  else if (cmd == 0x04) {
+                    std::string info(b.begin() + 4, b.end() - 1);
+                    auto field = [&](const char* key) -> std::string {
+                      std::string k = std::string(key) + "=";
+                      size_t p = info.find(k);
+                      if (p == std::string::npos) return "";
+                      p += k.size();
+                      size_t e = info.find(',', p);
+                      return info.substr(p, e == std::string::npos ? std::string::npos : e - p);
+                    };
+                    std::string type = field("type");
+                    id(b2500_dev_type).publish_state(type);
+                    id(b2500_dev_id).publish_state(field("id"));
+                    id(b2500_dev_mac).publish_state(field("mac"));
+                    id(b2500_fw_version).publish_state(field("version"));
+                    // Generation aus Geraetetyp ableiten (nur beim ersten Mal loggen)
+                    std::string pre = type.substr(0, 3);
+                    int gen; std::string compat;
+                    if (pre == "HMB") { gen = 1; compat = "V1 (HMB) erkannt – V1-Profil aktiv"; }
+                    else if (pre=="HMA"||pre=="HMF"||pre=="HMJ"||pre=="HMK"||pre=="HMG"||pre=="HMN") {
+                      gen = 2; compat = "unterstützt (V2: " + type + ")";
+                    } else {
+                      gen = 2; compat = "UNBEKANNT: " + type + " – als V2 behandelt, Werte evtl. falsch";
+                    }
+                    static int logged_gen = -1;
+                    if (gen != id(g_gen) || logged_gen != gen) {
+                      if (pre == "HMB")
+                        ESP_LOGW("b2500", "Geraet %s -> Generation 1 (V1-Profil). Ungetestet!", type.c_str());
+                      else if (compat.rfind("UNBEKANNT",0) == 0)
+                        ESP_LOGW("b2500", "Unbekannter Geraetetyp '%s' – als V2 behandelt, Datenfelder evtl. falsch!", type.c_str());
+                      else
+                        ESP_LOGI("b2500", "Geraet %s -> Generation 2 (V2-Profil)", type.c_str());
+                      logged_gen = gen;
+                    }
+                    id(g_gen) = gen;
+                    id(b2500_generation).publish_state(gen == 1 ? "1 (V1)" : "2 (V2)");
+                    id(b2500_fw_compat).publish_state(compat);
+                  }
+
+
+                  // ---------- 0x13 Timer Info ----------
+                  else if (cmd == 0x13 && b.size() >= 50) {
+                    id(b2500_adaptive_mode).publish_state(b[4] != 0);
+                    if (b.size() > 26) id(b2500_smartmeter_connected).publish_state(b[26] != 0);
+                    const int toff[5] = {5, 12, 19, 43, 50};
+                    datetime::TimeEntity* starts[5] = {id(t1_start),id(t2_start),id(t3_start),id(t4_start),id(t5_start)};
+                    datetime::TimeEntity* ends[5]   = {id(t1_end),id(t2_end),id(t3_end),id(t4_end),id(t5_end)};
+                    number::Number* pows[5] = {id(t1_pow),id(t2_pow),id(t3_pow),id(t4_pow),id(t5_pow)};
+                    switch_::Switch* ens[5] = {id(t1_en),id(t2_en),id(t3_en),id(t4_en),id(t5_en)};
+                    std::string summary;
+                    id(t_sync) = true;  // Widget-Sync -> set_action soll NICHT senden
+                    for (int t = 0; t < 5; t++) {
+                      int o = toff[t];
+                      if ((size_t)(o + 7) > b.size()) break;
+                      bool en = b[o] != 0;
+                      uint8_t sh=b[o+1], sm=b[o+2], eh=b[o+3], em=b[o+4];
+                      uint16_t pw = (uint16_t)b[o+5] | ((uint16_t)b[o+6] << 8);
+                      id(t_en)[t]=en; id(t_sh)[t]=sh; id(t_sm)[t]=sm; id(t_eh)[t]=eh; id(t_em)[t]=em; id(t_pw)[t]=pw;
+                      ens[t]->publish_state(en);
+                      pows[t]->publish_state(pw);
+                      { auto c = starts[t]->make_call(); c.set_hour(sh); c.set_minute(sm); c.set_second(0); c.perform(); }
+                      { auto c = ends[t]->make_call();   c.set_hour(eh); c.set_minute(em); c.set_second(0); c.perform(); }
+                      char seg[48];
+                      snprintf(seg, sizeof(seg), "T%d:%s %02d:%02d-%02d:%02d %dW", t+1, en?"on":"off", sh,sm,eh,em, (int)pw);
+                      if (t) summary += " | ";
+                      summary += seg;
+                    }
+                    id(t_sync) = false;
+                    id(t_known) = true;
+                    id(b2500_timers).publish_state(summary);
+                  }
+                }
+              }
+            }
+            line.clear();
+          }
