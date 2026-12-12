@@ -38,30 +38,39 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 
 ## Features
 
-- **Fully local** — no cloud, no Marstek app, no account. Cloud HTTP calls are
-  answered/rejected locally so the MCU stays happy.
+- **Fully local** — no cloud, no Marstek app, no account. The ESP emulates the cloud
+  (HTTP + MQTT) towards the MCU, so it stays happy without any internet access.
 - **Encrypted ESPHome API + OTA password** (secrets kept out of git).
-- **Unique device name per battery** (`hame-marstek-b2500-<mac>`), so several
-  units coexist.
+- **hm2mqtt-compatible entity IDs** — device name `hame-energy-hmj-2-<mac>` and the
+  same entity names as [hm2mqtt](https://github.com/tomquist/hm2mqtt)
+  (e.g. `number.hame_energy_hmj_2_<mac>_discharge_depth`), so existing dashboards and
+  automations keep working when switching over. Several units can coexist.
+- **Fast power updates** — runtime data (PV input, output, SoC) is polled every
+  **1 s**; cell, device and timer info every 30 s.
+- **Calibration & CT data** — read via the battery's local MQTT path (emulated on the ESP,
+  nothing leaves your network) alongside BLE.
 - **Automatic clock** — the ESP sets the battery's clock from NTP whenever it has
   a valid time (and daily), so discharge timers run on correct local time.
 - **Flash-friendly control** — settings use the device's **no-flash MQTT commands**
   by default (`cd=17/19/20`) so frequent changes don't wear out the MCU's flash.
   A *Use Flash Commands* switch forces the persistent BLE path when you want a
   setting to survive a reboot.
-- **Firmware/generation detection** — reads the device type, logs it, and warns on
-  unknown firmware. Adapts the control set for **V1 (HMB)** vs **V2 (HMA/HMF/HMJ/HMK)**.
+- **Generation detection** — reads the device type (0x04), shows it as *Device Generation* /
+  *Firmware Compatibility* and warns on unknown types. V1-only commands are only sent
+  when a **V1 (HMB)** is detected; V2 = HMA/HMF/HMJ/HMK/HMG/HMN.
+- **Built-in web UI** on port 80 (ESPHome `web_server`).
 
 ### Sensors
 
 | | |
 |---|---|
-| Battery | Battery Level (SoC), Battery Capacity (Wh), Battery Output Threshold |
-| PV in | PV Input 1/2 Power, Total Input Power |
+| Battery | Battery Percentage, Battery Capacity (Wh), Battery Output Threshold, Calibration Charge / Discharge (mAh) |
+| PV in | Input 1/2 Power, Total Input Power, Input 1/2 Charging, Input 1/2 Pass Through |
 | Output | Output 1/2 Power, Total Output Power, Output 1/2 Active |
-| Cells | Cell 1–14 Voltage, Cell Voltage Min / Max / Delta |
-| Energy | Daily Battery Charging / Discharging, Daily PV Charging, Daily Output Energy |
-| Status | Temperature 1/2, Device Scene, Device Time, Timer Info, Smart Meter Enabled/Connected |
+| Cells | Cell Voltage Host 1–14, Min / Max Cell Voltage Host, Cell Voltage Difference Host |
+| Energy | Daily Battery Charging / Discharging, Daily PV Charging, Daily Micro Reverse Output Power |
+| Smart meter | Smart Meter Enabled, CT Connected, Smart Meter Power Phase 1/2/3, Grid Power, Total Output |
+| Status | Temperature Min / Max, Scene, Device Time, Timer Info |
 | Device | Device Type / ID / MAC / Firmware Version / Generation, Firmware Compatibility |
 | Diagnostics | ESP Uptime, WiFi Signal + Signal Quality, ESP Reset Reason |
 
@@ -69,13 +78,14 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 
 | | |
 |---|---|
-| Depth of Discharge | `cd=19` / BLE `0x0B` |
-| Charge Mode | *Fully Charge Then Discharge* / *Simultaneous Charging/Discharging* / *PV2 Passthrough* (V1) |
-| Timers 1–5 | Enabled, Start Time, End Time, Output Power (`cd=20` / BLE `0x12`) |
+| Discharge Depth | `cd=19` / BLE `0x0B` |
+| Charging Mode | *Fully Charge Then Discharge* / *Simultaneous Charging/Discharging* / *PV2 Passthrough* (V1) |
+| Time Period 1–5 | Enabled, Start Time, End Time, Output Value (`cd=20` / BLE `0x12`) |
 | Surplus Feed-in | `0x35` |
-| Set Device Time | button (`0x14`) |
+| Sync Time | button (`0x14`) |
+| Restart | button — reboots the battery (BLE `0x25`) |
 | Use Flash Commands | switch (persistent vs. volatile) |
-| **V1 only (HMB)** | Output 1/2 Enabled, Discharge Threshold — sent only when a V1 device is detected |
+| **V1 only (HMB)** | Output 1/2 Enabled, Discharge Threshold (V1) — hidden by default, enable with `v1_internal: "false"`; commands are only sent when a V1 device is detected |
 
 ---
 
@@ -155,9 +165,11 @@ uart:
 
 1. Power the B2500 on with its button.
 2. Check the ESP32-C3's red LED is on and the device appears online in ESPHome / Home Assistant.
-3. In the ESPHome log, confirm the handshake runs cleanly
-   (`AT+QVERSION` → `AT+QSSLCERT` → `AT+QBLEADDR?` → `AT+QBLEADVSTART`) and that
-   telemetry (`[b2500_data]`) appears every ~5 s.
+3. In the ESPHome log, confirm that runtime telemetry (`[b2500_data]`) updates about
+   once per second. Within ~15 minutes `[b2500_mqtt] Steuer-Topic: …` should appear —
+   from then on calibration/CT values and the no-flash controls work.
+   To see the raw AT handshake (`AT+QVERSION` → `AT+QSSLCERT` → `AT+QBLEADDR?` →
+   `AT+QBLEADVSTART`), set `logger: level: DEBUG`.
 
 > Some units may use a different UART baud rate — if nothing appears, confirm it with a
 > logic analyzer and adjust `baud_rate`.
@@ -167,19 +179,35 @@ uart:
 ## Installation
 
 1. Install [ESPHome](https://esphome.io/guides/installing_esphome.html).
-2. Create `secrets.yaml` next to the config:
+2. Create `secrets.yaml` next to the config (template: [`secrets.yaml.example`](secrets.yaml.example)):
    ```yaml
    wifi_ssid: "YourSSID"
    wifi_password: "YourPassword"
    api_encryption_key: "<32-byte base64 key>"   # esphome generates one, or: openssl rand -base64 32
    ota_password: "<some password>"
    ```
-3. Flash:
+3. Adjust the `substitutions` at the top of `b2500-esp41d.yaml`:
+   ```yaml
+   substitutions:
+     device_name: "hame-energy-hmj-2-<your-ble-mac>"     # lowercase, no colons
+     friendly_name: "HAME Energy HMJ-2 <YOUR-BLE-MAC>"
+     v1_internal: "true"                                  # V1 (HMB): "false"
+     charge_mode_0: "Simultaneous Charging/Discharging"   # V1 (HMB): "PV2 Passthrough"
+   ```
+   The MAC in `friendly_name` is what ends up in the entity IDs — use the same one as
+   hm2mqtt if you want existing entities to match. Any unique value works otherwise;
+   the battery's own MAC is shown in the *Device MAC Address* sensor after the first boot.
+   For a **V1 (HMB)** both V1 lines must be changed, otherwise the V1 controls stay hidden
+   and the charging mode is labelled wrong.
+4. Flash:
    ```bash
    esphome run b2500-esp41d.yaml
    ```
-4. Add the device in Home Assistant (it appears as **HAME Marstek B2500 …**) using the
+5. Add the device in Home Assistant (it appears as **HAME Energy HMJ-2 …**) using the
    `api_encryption_key`.
+
+> ℹ️ Entity IDs are assigned once, at first registration. If you change the names later,
+> use **Recreate entity IDs** (top-right menu on the HA device page).
 
 ---
 
@@ -189,11 +217,20 @@ uart:
   sensors should work, but the V1-specific controls are untested (no HMB hardware).
 - **Cell voltages** only appear when the battery's BMS reports them (often not while
   idle / empty).
-- **Cloud emulation is intentionally disabled.** When the MCU believes it has a cloud
-  connection, it stops answering local BLE polls (no runtime data). B2500-ESP41D therefore
-  rejects cloud HTTP so local data keeps flowing. (The decoded cloud flow is kept in
-  [`OTA_ANALYSE.md`](OTA_ANALYSE.md)/notes for reference.)
-- **Smart-meter setup** is researched (CT/Shelly/P1 commands known) but not built in.
+- **The cloud is emulated locally, not contacted.** The ESP answers the MCU's HTTP calls
+  (e.g. `getDateInfo` with NTP time) and acts as its MQTT broker, so the MCU believes it
+  is online while BLE polling keeps running in parallel. Nothing leaves your network.
+- **The MQTT path needs time after an ESP reboot.** The battery only reconnects on its own
+  cycle, so for up to ~15 minutes calibration/CT values stay *unknown* and no-flash control
+  changes (Discharge Depth, Charging Mode, Time Periods) are dropped (logged as
+  `MQTT noch nicht bereit`). Turn on *Use Flash Commands* if you need to change settings
+  right away. BLE data (power, SoC, cells), Surplus Feed-in, Sync Time and Restart work
+  immediately.
+- **Smart-meter power values are unverified** — the author's unit has no CT attached (all
+  values read 0), so the mapping of the `cd=28` fields to phase/grid power may be wrong.
+- **Smart-meter setup** (configuring CT/Shelly/P1) is researched but not built in; only
+  reading the CT values is.
+- **Per-channel PV voltage/current** and extra-battery data are not exposed yet.
 - **Main-board firmware updates** were reverse-engineered but **deliberately not
   implemented** — flashing the main MCU in-place is risky. See [`OTA_ANALYSE.md`](OTA_ANALYSE.md).
 

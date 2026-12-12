@@ -516,6 +516,12 @@ button:
     name: "Sync Time"                   # CMD_SET_DATETIME (0x14)
     on_press:
       - script.execute: sync_device_time
+  - platform: template
+    name: "Restart"                     # CMD_REBOOT (0x25) -> 73 06 23 25 01 <xor>, BLE sofort
+    icon: "mdi:restart"
+    entity_category: config
+    on_press:
+      - lambda: 'id(send_poll)->execute(0x25);'
 
 
 # ---------------------------------------------------------------------------
