@@ -58,6 +58,8 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 - **Generation detection** — reads the device type (0x04), shows it as *Device Generation* /
   *Firmware Compatibility* and warns on unknown types. V1-only commands are only sent
   when a **V1 (HMB)** is detected; V2 = HMA/HMF/HMJ/HMK/HMG/HMN.
+- **Passthrough mode (V2, experimental)** — the output follows the PV input, so the
+  battery is never discharged and only PV surplus charges it. See [Passthrough mode](#passthrough-mode).
 - **Built-in web UI** on port 80 (ESPHome `web_server`).
 
 ### Sensors
@@ -85,7 +87,57 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 | Sync Time | button (`0x14`) |
 | Restart | button — reboots the battery (BLE `0x25`) |
 | Use Flash Commands | switch (persistent vs. volatile) |
+| Passthrough Mode | switch + *Passthrough Max Power*, *Passthrough Offset*; sensor *Passthrough Setpoint* (V2 only) |
 | **V1 only (HMB)** | Output 1/2 Enabled, Discharge Threshold (V1) — hidden by default, enable with `v1_internal: "false"`; commands are only sent when a V1 device is detected |
+
+### Passthrough mode
+
+> **Experimental** — not yet verified on real hardware.
+
+The B2500 has no setting for "use PV directly and leave the battery alone". *Passthrough Mode*
+emulates it on the ESP: every 5 s it sets the output to
+
+`output = Total Input Power − Passthrough Offset`, capped at *Passthrough Max Power*.
+
+Because the output never exceeds the PV input, the battery doesn't discharge; any PV surplus
+above the output still charges it.
+
+- **Below 80 W** (the micro-inverter's minimum) the output is switched **off** (back on from 100 W,
+  hysteresis). Decreases are sent immediately (≥ 5 W), increases from 15 W to avoid flapping.
+- Uses the volatile `cd=20` timer command only — **never flash**, even if *Use Flash Commands*
+  is on. Internally: timer 1 = 00:00–23:59 at the setpoint, timers 2–5 off.
+- Your own timer plan is kept: while passthrough is on, timer edits are stored but not sent.
+  Turning passthrough off restores your plan. After an ESP or battery reboot passthrough is off
+  and the battery runs its stored plan again.
+- Requirements: V2 device, *Charging Mode* = *Simultaneous Charging/Discharging*, adaptive
+  (smart meter) mode off (it overrides timers), and the MQTT path ready (≈ 15 min after a battery
+  reboot, see [Limitations](#limitations)). The switch turns itself back off and logs why if a
+  requirement is missing.
+- *Passthrough Offset* (default 15 W) covers conversion losses and control lag. If you still see
+  small battery discharge, increase it.
+- V1 (HMB) has a native *PV2 Passthrough* charging mode; this feature is disabled there.
+
+### Mainboard firmware update
+
+> **Experimental** — tested end-to-end on an HMA-1 (232.8). A failed update leaves the main MCU
+> waiting in its bootloader; simply start the update again.
+
+The ESP can flash the battery's main MCU itself, using the vendor bootloader protocol
+(details in `OTA_ANALYSE.md`). No PC or app needed:
+
+1. Choose *Mainboard Firmware*:
+   - *Hame-Server (aktuell)* → `www.hamedata.com/app/download/neng/B2500_All_<model>.bin`
+   - *Archiv: neueste / vorherige / aelteste Version* → images for your exact device type from
+     [sphings79/marstek-firmware-archiv](https://github.com/sphings79/marstek-firmware-archiv)
+     (list refreshed daily, shown in *Mainboard Firmware verfuegbar*)
+2. Turn on *Mainboard Update Freigabe* (valid for one start), press *Mainboard Update starten*.
+3. Watch *Mainboard Update Status* / *Progress*; *Mainboard Update Abbruchgrund* shows why an
+   update was aborted.
+
+The image is downloaded into the ESP's spare OTA partition and validated (size, vector table,
+device type) before anything is sent to the battery. Supported: HMA, HMJ, HMK (V2 layout);
+HMB (V1) and HMF use a different image layout and are rejected. `tools/mb_ota.py` does the same
+from a PC via the `mb_ota_frame` API action.
 
 ---
 

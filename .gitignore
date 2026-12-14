@@ -44,3 +44,8 @@ disasm*.txt
 .DS_Store
 Thumbs.db
 *.swp
+
+# Android app packages (large, redistributable binaries - do not commit)
+*.xapk
+*.apk
+*.so

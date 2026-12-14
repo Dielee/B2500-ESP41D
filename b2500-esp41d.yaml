@@ -7,10 +7,10 @@ substitutions:
   # entity_id-Schema wie hm2mqtt: hame_energy_<typ>_<mac> (abgeleitet aus dem Node-Namen).
   # MAC = die vom Akku per BLE gemeldete Adptr-MAC (146393C65F34), Typ = hmj-2.
   # Fuer ein anderes Geraet hier anpassen (bleibt pro Geraet fest -> name_add_mac_suffix aus).
-  device_name: "hame-energy-hmj-2-146393c65f34"
+  device_name: "hame-energy-debug"
   # HA bildet die entity_id aus dem friendly_name (has_entity_name) -> MAC MUSS hier rein,
   # sonst fehlt sie in der entity_id. Slug ergibt: hame_energy_hmj_2_146393c65f34
-  friendly_name: "HAME Energy HMJ-2 146393C65F34"
+  friendly_name: "HAME Energy DEBUG"
   # Geraetegeneration dieses Images: "true" = V2 (HMA/HMF/HMJ/HMK), V1-Steuerungen ausgeblendet.
   # Fuer ein V1-Geraet (HMB) auf "false" setzen und neu flashen -> V1-Entities werden sichtbar.
   v1_internal: "true"
@@ -26,6 +26,13 @@ esphome:
   project:
     name: "hame.marstek-b2500-fc41d-bridge"
     version: "1.0.0"
+  includes:
+    - <esp_ota_ops.h>                     # Mainboard-Update: Image in der freien OTA-Partition zwischenspeichern
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          if (id(mbu_phase) == 0) id(mbu_status).publish_state("Bereit");
   platformio_options:
     build_flags:
       - -DARDUINO_LOOP_STACK_SIZE=16384   # grosse UART-Lambda + API-Verschluesselung brauchen mehr Stack
@@ -45,6 +52,25 @@ wifi:
 api:
   encryption:
     key: !secret api_encryption_key
+  actions:
+    # Mainboard-OTA-Bruecke (EXPERIMENTELL): schreibt einen fertigen Frame (Byte-Array) 1:1 auf den Host-UART.
+    # Wird von tools/mb_ota.py gesteuert. Nur wirksam, wenn der Schalter "Mainboard OTA" an ist.
+    - action: mb_ota_frame
+      variables:
+        frame: int[]            # ein Element pro Byte (0..255)
+      then:
+        - lambda: |-
+            if (!id(sw_mb_ota).state) { ESP_LOGW("b2500_ota", "Mainboard OTA ist aus -> Frame verworfen"); return; }
+            std::vector<uint8_t> f;
+            for (auto v : frame) f.push_back((uint8_t) v);
+            if (f.empty()) return;
+            id(ota_last) = millis();
+            id(ota_txq).push_back(f);   // Hauptschleife schreibt (gleiche Stelle/Zeitpunkt wie normale Polls)
+
+http_request:                         # Mainboard-Update: Firmware-Image per HTTP laden
+  id: mb_http
+  verify_ssl: false
+  timeout: 15s
 
 ota:
   platform: esphome
@@ -130,6 +156,94 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  # Mainboard-OTA: Zeitpunkt des letzten OTA-Frames (Ruhezustand der eigenen Abfragen solange aktiv)
+  - id: ota_last
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: ota_txq                        # Mainboard-OTA: Frames, die die Hauptschleife an den Host schreibt
+    type: std::vector<std::vector<uint8_t>>
+    restore_value: no
+  # Mainboard-Update (vom ESP selbst gesteuert)
+  - id: mbu_phase                      # 1 = Update laeuft (ueberlebt den Strom-Reset beim Bootloader-Start)
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: mbu_result                     # 1 = letztes Update erfolgreich (Anzeige nach dem Neustart)
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: mbu_size                       # App-Groesse / ~Summe des geladenen Images (Pruefung nach Neustart)
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: mbu_sum
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: mbu_url                        # aufgeloeste Download-URL
+    type: std::string
+    restore_value: no
+  - id: mbu_list                       # Archiv-Pfade fuer den eigenen Geraetetyp, neueste zuerst
+    type: std::vector<std::string>
+    restore_value: no
+  - id: mbu_model                      # zuletzt erkanntes Modell 1=HMA 2=HMJ 3=HMK (fuer Rettung aus dem Bootloader)
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: mbu_refresh_req                # Archiv-Liste neu holen (Worker-Task)
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mbu_job_busy                   # HTTP-Worker-Task laeuft (Download/Archiv-Liste, ausserhalb der Hauptschleife)
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mbu_job_done
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mbu_job_kind                   # 1 = Archiv-Liste, 2 = Image-Download
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: mbu_job_err
+    type: std::string
+    restore_value: no
+  - id: mbu_job_len
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: mbu_job_dev
+    type: std::string
+    restore_value: no
+  - id: mbu_avail_txt
+    type: std::string
+    restore_value: no
+  - id: mbu_req
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mbu_rx_new                     # letzte Host-/Bootloader-Antwort (cmd + Nutzdaten)
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mbu_rx_cmd
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: mbu_rx_pl
+    type: std::vector<uint8_t>
+    restore_value: no
+  - id: mbu_app_seen                   # Host hat App-typische AT-Befehle gesendet (= laeuft als App, nicht Bootloader)
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Passthrough: zuletzt gesendeter Ausgangs-Sollwert (-1 = noch nichts gesendet, 0 = Ausgang aus)
+  - id: pt_last
+    type: int
+    restore_value: no
+    initial_value: '-1'
   - id: http_url
     type: std::string
     restore_value: no
@@ -157,6 +271,7 @@ script:
   - id: sync_device_time
     then:
       - lambda: |-
+          if (id(sw_mb_ota).state) return;   // Mainboard-OTA aktiv: nichts an den Host senden
           auto t = id(sntp_time).now();
           if (!t.is_valid()) { ESP_LOGW("b2500_time", "Zeit noch nicht gueltig"); return; }
           std::vector<uint8_t> f = {0x73, 13, 0x23, 0x14};
@@ -177,6 +292,7 @@ script:
     parameters: { cmd_id: int }
     then:
       - lambda: |-
+          if (id(sw_mb_ota).state) return;   // Mainboard-OTA aktiv: nichts an den Host senden
           uint8_t f[6] = {0x73, 0x06, 0x23, (uint8_t)cmd_id, 0x01, 0x00};
           uint8_t x = 0; for (int i = 0; i < 5; i++) x ^= f[i];
           f[5] = x; id(b2500_uart).write_array(f, 6);
@@ -185,6 +301,7 @@ script:
     parameters: { cmd_id: int, b0: int }
     then:
       - lambda: |-
+          if (id(sw_mb_ota).state) return;   // Mainboard-OTA aktiv: nichts an den Host senden
           uint8_t f[6] = {0x73, 0x06, 0x23, (uint8_t)cmd_id, (uint8_t)b0, 0x00};
           uint8_t x = 0; for (int i = 0; i < 5; i++) x ^= f[i];
           f[5] = x; id(b2500_uart).write_array(f, 6);
@@ -194,6 +311,7 @@ script:
     parameters: { cmd_id: int, val: int }
     then:
       - lambda: |-
+          if (id(sw_mb_ota).state) return;   // Mainboard-OTA aktiv: nichts an den Host senden
           uint16_t v = (uint16_t)val;
           uint8_t f[7] = {0x73, 0x07, 0x23, (uint8_t)cmd_id, (uint8_t)(v & 0xFF), (uint8_t)(v >> 8), 0x00};
           uint8_t x = 0; for (int i = 0; i < 6; i++) x ^= f[i];
@@ -206,6 +324,7 @@ script:
     parameters: { payload: string }
     then:
       - lambda: |-
+          if (id(sw_mb_ota).state) return;   // Mainboard-OTA aktiv: nichts an den Host senden
           if (!id(mqtt_ready) || id(mqtt_topic).empty()) {
             ESP_LOGW("b2500_mqtt", "MQTT noch nicht bereit, verworfen: %s", payload.c_str());
             return;
@@ -221,6 +340,11 @@ script:
     then:
       - lambda: |-
           if (!id(t_known)) return;   // erst nach erstem Timer-Read senden
+          if (id(sw_mb_ota).state) return;   // Mainboard-OTA aktiv: nichts an den Host senden
+          if (id(sw_passthrough).state) {   // Plan wird beim Ausschalten von Passthrough angewendet
+            ESP_LOGI("b2500_pt", "Passthrough aktiv: Timer-Plan gemerkt, wird beim Ausschalten gesendet");
+            return;
+          }
           if (id(sw_use_flash).state) {
             // BLE SET_TIMERS 0x12: alle 5 Timer je 7 Byte -> dauerhaft im Flash
             std::vector<uint8_t> f = {0x73, 0x28, 0x23, 0x12};
@@ -247,6 +371,26 @@ script:
             p += buf;
           }
           id(send_mqtt)->execute(p);
+
+  # Passthrough-Sollwert senden: IMMER fluechtig per MQTT cd=20 (nie Flash, unabhaengig von "Use Flash Commands").
+  # power > 0: Timer 1 = 00:00-23:59 mit <power> W, Timer 2-5 aus. power == 0: alle Timer aus -> Ausgang 0 W.
+  - id: send_pt
+    parameters: { power: int }
+    then:
+      - lambda: |-
+          std::string p = "cd=20,md=0";
+          char buf[64];
+          for (int i = 0; i < 5; i++) {
+            bool on = (i == 0 && power > 0);
+            snprintf(buf, sizeof(buf), ",a%d=%d,b%d=0:0,e%d=23:59,v%d=%d",
+                     i+1, on ? 1 : 0, i+1, i+1, i+1, on ? power : 80);
+            p += buf;
+          }
+          id(send_mqtt)->execute(p);
+          if (id(mqtt_ready)) {
+            id(pt_last) = power;
+            id(pt_setpoint).publish_state(power);
+          }
 
 # ---------------------------------------------------------------------------
 # Eingaben / Steuerung (Namen wie tomquist/esphome-b2500)
@@ -355,6 +499,35 @@ number:
           else id(send_mqtt)->execute("cd=19,md=" + to_string((int) x));              // MQTT, ohne Flash
 
   - platform: template
+    name: "Passthrough Max Power"       # Obergrenze des Ausgangs im Passthrough-Modus
+    id: num_pt_max
+    min_value: 80
+    max_value: 800
+    step: 10
+    initial_value: 800
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "W"
+    device_class: power
+    entity_category: config
+    set_action:
+      - lambda: 'id(pt_last) = -1;'
+  - platform: template
+    name: "Passthrough Offset"          # Sicherheitsabstand unter PV (Wandlerverluste/Regel-Lag), damit der Akku nicht entlaedt
+    id: num_pt_offset
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 15
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "W"
+    device_class: power
+    entity_category: config
+    set_action:
+      - lambda: 'id(pt_last) = -1;'
+
+  - platform: template
     name: "Time Period 1 Output Value"
     id: t1_pow
     min_value: 80
@@ -411,6 +584,21 @@ number:
       - lambda: 'id(t_pw)[4]=(uint16_t)x; id(send_timers)->execute();'
 
 select:
+  # Mainboard-Firmware: wird beim Start passend zum gemeldeten Geraetetyp aufgeloest.
+  # Hame-Server: B2500_All_<Modell>.bin | Archiv: github.com/sphings79/marstek-firmware-archiv,
+  # firmwares/<Typ>/<Version>/*.bin (Liste: Sensor "Mainboard Firmware verfuegbar", taeglich aktualisiert).
+  - platform: template
+    name: "Mainboard Firmware"
+    id: sel_mbu_fw
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    icon: mdi:chip
+    options:
+      - "Hame-Server (aktuell)"
+      - "Archiv: neueste Version"
+      - "Archiv: vorherige Version"
+      - "Archiv: aelteste Version"
   - platform: template
     name: "Charging Mode"               # CMD_LOAD_FIRST_ENABLED (0x0D), bit0
     id: sel_charge_mode
@@ -460,6 +648,55 @@ switch:
     restore_mode: RESTORE_DEFAULT_OFF
     entity_category: config
     icon: mdi:flash
+
+  # Mainboard-OTA (EXPERIMENTELL): erlaubt tools/mb_ota.py, Frames an den Host zu senden.
+  # Solange an, sendet das ESP selbst NICHTS an den Host (keine Polls/MQTT/Zeit) -> stoert den Bootloader nicht.
+  - platform: template
+    name: "Mainboard OTA"
+    id: sw_mb_ota
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF   # muss den Strom-Reset des FC41D-Steckplatzes (Bootloader-Start) ueberstehen
+    entity_category: config
+    icon: mdi:chip
+
+  # Mainboard-Update: Sicherung gegen versehentliches Starten (nach Neustart immer aus)
+  - platform: template
+    name: "Mainboard Update Freigabe"
+    id: sw_mbu_arm
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    entity_category: config
+    icon: mdi:shield-alert
+
+  # Passthrough (nur V2/HMJ): Ausgang folgt der PV-Leistung -> Akku wird nie entladen, PV-Ueberschuss laedt.
+  # Regelt fluechtig ueber cd=20 (kein Flash). Nach Neustart immer aus (Geraet faellt auf seinen Timer-Plan zurueck).
+  - platform: template
+    name: "Passthrough Mode"
+    id: sw_passthrough
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    icon: mdi:solar-power-variant
+    turn_on_action:
+      - lambda: |-
+          if (id(g_gen) != 2) {
+            ESP_LOGW("b2500_pt", "Passthrough nur bei V2 (HMJ); V1 hat den nativen Modus 'PV2 Passthrough'");
+            id(sw_passthrough).publish_state(false); return;
+          }
+          if (!id(t_known) || !id(mqtt_ready)) {
+            ESP_LOGW("b2500_pt", "Passthrough noch nicht moeglich: Timer-Plan %s, MQTT %s",
+                     id(t_known) ? "bekannt" : "unbekannt", id(mqtt_ready) ? "bereit" : "nicht bereit");
+            id(sw_passthrough).publish_state(false); return;
+          }
+          if (id(sel_charge_mode).state == "Fully Charge Then Discharge")
+            ESP_LOGW("b2500_pt", "Charging Mode 'Fully Charge Then Discharge': Ausgang erst bei vollem Akku. Fuer Passthrough '${charge_mode_0}' waehlen.");
+          id(pt_last) = -1;   // naechster Regelzyklus sendet sofort
+          ESP_LOGI("b2500_pt", "Passthrough AN");
+    turn_off_action:
+      - lambda: |-
+          id(pt_last) = -1;
+          id(pt_setpoint).publish_state(NAN);
+          ESP_LOGI("b2500_pt", "Passthrough AUS -> eigenen Timer-Plan wiederherstellen");
+          id(send_timers)->execute();
 
   - platform: template
     name: "Surplus Feed-in"             # CMD_SET_SURPLUS_FEED_IN (0x35)
@@ -517,6 +754,12 @@ button:
     on_press:
       - script.execute: sync_device_time
   - platform: template
+    name: "Mainboard Update starten"    # laedt das Image von "Mainboard Update URL" und flasht den Host
+    icon: mdi:chip
+    entity_category: config
+    on_press:
+      - lambda: 'id(mbu_req) = true;'
+  - platform: template
     name: "Restart"                     # CMD_REBOOT (0x25) -> 73 06 23 25 01 <xor>, BLE sofort
     icon: "mdi:restart"
     entity_category: config
@@ -528,6 +771,13 @@ button:
 # Sensoren (nur lesend; Namen wie tomquist/esphome-b2500)
 # ---------------------------------------------------------------------------
 sensor:
+  - platform: template
+    name: "Mainboard Update Progress"
+    id: mbu_progress
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    icon: mdi:progress-upload
+    entity_category: diagnostic
   - platform: template
     name: "Battery Output Threshold"   # @19, bei V2/HMJ nur lesbar: aktueller Ausgangs-Sollwert (Ausgang 1+2)
     id: b2500_output_threshold
@@ -638,6 +888,14 @@ sensor:
     device_class: power
     state_class: measurement
     accuracy_decimals: 0
+  - platform: template
+    name: "Passthrough Setpoint"        # zuletzt gesendeter Ausgangs-Sollwert (0 = Ausgang aus), leer wenn Passthrough aus
+    id: pt_setpoint
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:solar-power-variant
   - platform: template
     name: "Output 1 Power"
     id: b2500_out1_power
@@ -791,11 +1049,446 @@ text_sensor:
   - platform: template
     name: "Timer Info"
     id: b2500_timers
+  - platform: template
+    name: "Mainboard Update Status"
+    id: mbu_status
+    icon: mdi:chip
+    entity_category: diagnostic
+  - platform: template
+    name: "Mainboard Firmware verfuegbar"   # Archiv-Versionen fuer den eigenen Geraetetyp
+    id: mbu_avail
+    icon: mdi:archive
+    entity_category: diagnostic
+  - platform: template
+    name: "Mainboard Update Abbruchgrund"
+    id: mbu_error
+    icon: mdi:alert-circle
+    entity_category: diagnostic
 
 # ---------------------------------------------------------------------------
 # Hauptschleife: FC41D-/App-Emulation + Frame-Verarbeitung
 # ---------------------------------------------------------------------------
 interval:
+  # Mainboard-OTA-Sicherung: 10 min ohne OTA-Frame -> Schalter aus (ESP sendet wieder Polls/MQTT)
+  - interval: 10s
+    then:
+      - lambda: |-
+          if (id(sw_mb_ota).state && id(mbu_phase) == 0 && millis() - id(ota_last) > 600000) {
+            ESP_LOGW("b2500_ota", "10 min ohne OTA-Frame -> Mainboard OTA aus");
+            id(sw_mb_ota).turn_off();
+          }
+
+  # Archiv-Liste: einmal sobald der Geraetetyp bekannt ist, danach taeglich
+  - interval: 60s
+    then:
+      - lambda: |-
+          static uint32_t last = 0; static bool done = false;
+          const std::string &dt = id(b2500_dev_type).state;
+          if (dt.size() >= 3) {
+            int code = dt.rfind("HMA", 0) == 0 ? 1 : dt.rfind("HMJ", 0) == 0 ? 2 : dt.rfind("HMK", 0) == 0 ? 3 : 0;
+            if (code && id(mbu_model) != code) id(mbu_model) = code;
+          }
+          if (dt.empty() || !wifi::global_wifi_component->is_connected()) return;
+          if (!done || millis() - last > 86400000UL) { done = true; last = millis(); id(mbu_refresh_req) = true; }
+
+  # Mainboard-Update-Ablauf (Protokoll: siehe tools/mb_ota.py / OTA_ANALYSE.md)
+  # Image wird in die freie ESP-OTA-Partition geladen (ueberlebt den Strom-Reset beim Bootloader-Start).
+  - interval: 20ms
+    then:
+      - lambda: |-
+          enum { IDLE, RESOLVE, DL_START, DL_RUN, DL_WAIT, DL, ENTER, ENTER_SAVE, WAIT_RB, OPEN, INIT, WAIT_INIT, WRITE, WAIT_W, DONE, DONE_SAVE, WAIT_DONE, VERIFY_APP };
+          static int st = IDLE, attempt = 0;
+          static uint32_t t0 = 0, tsend = 0, blk = 0, nblk = 0;
+          static bool booted = false, auto_resume = false;
+          static std::string model;          // "HMA"/"HMJ"/"HMK" des laufenden Updates
+          static const uint32_t APP_OFF = 0x7800, MAX_APP = 0x2D000;
+          const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
+
+          auto status = [&](const std::string &s) {
+            if (id(mbu_status).state != s) { id(mbu_status).publish_state(s); ESP_LOGI("b2500_mbu", "%s", s.c_str()); }
+          };
+          auto fail = [&](const std::string &why) {
+            ESP_LOGE("b2500_mbu", "Abbruch: %s", why.c_str());
+            id(mbu_error).publish_state(why);
+            id(mbu_status).publish_state("Abgebrochen");
+            id(mbu_phase) = 0; st = IDLE;
+            id(ota_txq).clear();
+            id(sw_mb_ota).turn_off();
+            global_preferences->sync();
+          };
+          auto tx = [&](uint8_t cmd, const uint8_t *p, size_t n) {
+            std::vector<uint8_t> f = {0x73, 0, cmd};
+            f.insert(f.end(), p, p + n);
+            f[1] = (uint8_t) (f.size() + 1 - (cmd == 0x51 ? 0x80 : 0));   // Bootloader-RX addiert bei 0x51 selbst 128
+            uint8_t x = 0; for (auto c : f) x ^= c; f.push_back(x);
+            id(ota_txq).push_back(f); id(ota_last) = millis();
+            id(mbu_rx_new) = false; tsend = millis();
+          };
+          auto got = [&](uint8_t cmd) { return id(mbu_rx_new) && id(mbu_rx_cmd) == cmd; };
+          auto le32 = [](uint8_t *d, uint32_t v) { for (int i = 0; i < 4; i++) d[i] = v >> (8 * i); };
+
+          // ---- HTTP-Worker: eigener FreeRTOS-Task, damit die Hauptschleife (Task-Watchdog, API, UART) weiterlaeuft
+          static TaskFunction_t worker = [](void *arg) {
+            const int job = (int) (intptr_t) arg;
+            const uint32_t MAXLEN = 0x7800 + 0x2D000;
+            const esp_partition_t *p = esp_ota_get_next_update_partition(nullptr);
+            std::string err; uint32_t len = 0;
+            std::vector<std::pair<long, std::string>> found;
+            const std::string pre = "firmwares/" + id(mbu_job_dev) + "/";
+            const std::string key = "\"path\":\"";
+            std::string url = (job == 1) ? std::string("https://api.github.com/repos/sphings79/marstek-firmware-archiv/git/trees/main?recursive=1")
+                                         : id(mbu_url);
+            do {
+              if (job == 2) {
+                if (p == nullptr) { err = "Keine freie OTA-Partition auf dem ESP"; break; }
+                if (esp_partition_erase_range(p, 0, (MAXLEN + 0xFFF) & ~0xFFF) != ESP_OK) { err = "Zwischenspeicher (Flash) nicht loeschbar"; break; }
+              }
+              auto c = id(mb_http)->get(url);
+              if (!c) { err = "keine Verbindung zum Server"; break; }
+              if (c->status_code != 200) { err = "HTTP " + to_string(c->status_code); c->end(); break; }
+              static uint8_t buf[1024];
+              std::string win, path; bool cap = false, too_big = false;
+              uint32_t last = millis();
+              while (!c->is_read_complete()) {
+                int r = c->read(buf, sizeof(buf));
+                if (r < 0) break;
+                if (r == 0) { if (millis() - last > 15000) break; vTaskDelay(1); continue; }
+                last = millis();
+                if (job == 2) {
+                  if (len + r > MAXLEN) { too_big = true; break; }
+                  esp_partition_write(p, len, buf, r);
+                } else {
+                  for (int i = 0; i < r; i++) {        // Pfade "firmwares/<Typ>/<Version>/<Datei>.bin" aus dem JSON-Strom
+                    char ch = (char) buf[i];
+                    if (cap) {
+                      if (ch == '"') {
+                        cap = false;
+                        if (path.rfind(pre, 0) == 0 && path.size() > 4 && path.compare(path.size() - 4, 4, ".bin") == 0) {
+                          std::string rest = path.substr(pre.size());
+                          size_t sl = rest.find('/');
+                          if (sl != std::string::npos && rest.find('/', sl + 1) == std::string::npos) {
+                            long v = atol(rest.substr(0, sl).c_str());
+                            if (v > 0) found.push_back({v, path});
+                          }
+                        }
+                      } else if (path.size() < 200) path.push_back(ch);
+                      continue;
+                    }
+                    win.push_back(ch); if (win.size() > key.size()) win.erase(0, 1);
+                    if (win == key) { cap = true; path.clear(); }
+                  }
+                }
+                len += r;
+                vTaskDelay(1);
+              }
+              bool complete = c->is_read_complete();
+              c->end();
+              if (too_big) err = "Image zu gross (max. " + to_string(MAXLEN) + " Bytes)";
+              else if (!complete) err = "Download abgebrochen nach " + to_string(len) + " Bytes";
+            } while (0);
+            if (job == 1 && err.empty()) {
+              std::sort(found.begin(), found.end(), [](const std::pair<long, std::string> &a, const std::pair<long, std::string> &b) { return a.first > b.first; });
+              std::vector<std::string> L; std::string txt = id(mbu_job_dev) + ":";
+              for (auto &f : found) { L.push_back(f.second); txt += " " + to_string(f.first); }
+              if (found.empty()) txt += " keine";
+              id(mbu_list) = L; id(mbu_avail_txt) = txt;
+            }
+            id(mbu_job_err) = err; id(mbu_job_len) = len; id(mbu_job_kind) = job;
+            id(mbu_job_done) = true; id(mbu_job_busy) = false;
+            vTaskDelete(nullptr);
+          };
+          auto start_job = [&](int job) -> bool {
+            if (id(mbu_job_busy)) return false;
+            id(mbu_job_busy) = true; id(mbu_job_done) = false;
+            if (xTaskCreate(worker, "mbu_http", 12288, (void *) (intptr_t) job, 1, nullptr) != pdPASS) {
+              id(mbu_job_busy) = false; return false;
+            }
+            return true;
+          };
+          // Ergebnis einer Archiv-Abfrage veroeffentlichen (Hauptschleife = einziger Ort fuer publish_state)
+          if (id(mbu_job_done) && id(mbu_job_kind) == 1 && st != RESOLVE) {
+            id(mbu_job_done) = false;
+            if (id(mbu_job_err).empty()) { id(mbu_avail).publish_state(id(mbu_avail_txt)); ESP_LOGI("b2500_mbu", "Archiv: %s", id(mbu_avail_txt).c_str()); }
+            else ESP_LOGW("b2500_mbu", "Archiv-Liste: %s", id(mbu_job_err).c_str());
+          }
+
+          if (!booted) {
+            booted = true;
+            if (id(mbu_phase) == 1) {        // Neustart waehrend des Updates (normal nach 0x2b) -> fortsetzen
+              auto_resume = true; id(mbu_app_seen) = false; t0 = millis(); st = DL_WAIT;
+              status("Setze nach Neustart fort");
+            } else if (id(mbu_phase) == 0 && id(sw_mb_ota).state) {
+              ESP_LOGW("b2500_mbu", "Mainboard OTA war nach Neustart noch an (kein Update aktiv) -> aus");
+              id(sw_mb_ota).turn_off();
+            } else if (id(mbu_phase) == 2) { // Neustart nach DONE (normal: neue Firmware startet) -> pruefen
+              id(mbu_phase) = 0; id(mbu_result) = 0; id(sw_mb_ota).turn_off();
+              t0 = millis(); st = VERIFY_APP; status("Abgeschlossen - warte auf neue Firmware");
+            }
+          }
+
+          switch (st) {
+          case IDLE: {
+            if (id(mbu_refresh_req) && !id(mbu_job_busy) && !id(b2500_dev_type).state.empty()) {
+              id(mbu_refresh_req) = false; id(mbu_job_dev) = id(b2500_dev_type).state; start_job(1);
+            }
+            if (!id(mbu_req)) return;
+            if (id(mbu_job_busy)) { status("Warte auf laufende Archiv-Abfrage"); return; }   // Anfrage bleibt stehen
+            id(mbu_req) = false;
+            id(mbu_error).publish_state("-"); id(mbu_progress).publish_state(0);
+            if (!id(sw_mbu_arm).state) { fail("Freigabe-Schalter ist aus"); return; }
+            // ---- URL passend zum Geraet aufloesen
+            static const char *MODELS[] = {"", "HMA", "HMJ", "HMK"};
+            std::string dev = id(b2500_dev_type).state;
+            auto sel = id(sel_mbu_fw).active_index();
+            size_t si = sel.has_value() ? *sel : 0;
+            model.clear();
+            if (dev.size() >= 3) {
+              model = dev.substr(0, 3);
+              int code = (model == "HMA") ? 1 : (model == "HMJ") ? 2 : (model == "HMK") ? 3 : 0;
+              if (code == 0) { fail("Modell " + dev + " wird vom Updater nicht unterstuetzt"); return; }
+              if (id(mbu_model) != code) { id(mbu_model) = code; global_preferences->sync(); }
+            } else {
+              // Speicher meldet keinen Typ (haengt z.B. im Bootloader): nur Hame-Image des zuletzt erkannten Modells
+              if (id(mbu_model) < 1 || id(mbu_model) > 3) { fail("Gerätetyp unbekannt und kein Modell gespeichert"); return; }
+              if (si != 0) { fail("Gerätetyp unbekannt - im Bootloader nur 'Hame-Server (aktuell)' möglich"); return; }
+              model = MODELS[id(mbu_model)];
+              ESP_LOGW("b2500_mbu", "Geraetetyp unbekannt -> zuletzt erkanntes Modell %s", model.c_str());
+            }
+            if (part == nullptr) { fail("Keine freie OTA-Partition auf dem ESP"); return; }
+            id(sw_mbu_arm).turn_off();       // Freigabe gilt fuer genau einen Start
+            auto_resume = false;
+            if (si == 0) {
+              id(mbu_url) = "http://www.hamedata.com/app/download/neng/B2500_All_" + model + ".bin";
+              st = DL_START;
+            } else {
+              status("Frage Archiv ab");
+              id(mbu_job_dev) = dev; id(mbu_job_done) = false;
+              start_job(1); t0 = si; st = RESOLVE;   // t0 merkt sich hier die Auswahl
+            }
+            return;
+          }
+          case RESOLVE: {
+            if (!id(mbu_job_done)) return;
+            id(mbu_job_done) = false;
+            if (!id(mbu_job_err).empty()) { fail("Archiv nicht abrufbar (" + id(mbu_job_err) + ")"); return; }
+            id(mbu_avail).publish_state(id(mbu_avail_txt));
+            auto &L = id(mbu_list);
+            std::string dev = id(mbu_job_dev);
+            if (L.empty()) { fail("Keine Archiv-Firmware für " + dev + " gefunden"); return; }
+            size_t k = (t0 == 1) ? 0 : (t0 == 2) ? 1 : L.size() - 1;
+            if (k >= L.size()) { fail("Archiv hat keine vorherige Version für " + dev); return; }
+            id(mbu_url) = "https://raw.githubusercontent.com/sphings79/marstek-firmware-archiv/main/" + L[k];
+            st = DL_START;
+            return;
+          }
+          case DL_START:
+            status("Lade Image");
+            ESP_LOGI("b2500_mbu", "Lade %s", id(mbu_url).c_str());
+            if (!start_job(2)) { fail("Download-Task nicht startbar"); return; }
+            st = DL_RUN;
+            return;
+          case DL_RUN:
+            if (!id(mbu_job_done)) return;
+            id(mbu_job_done) = false;
+            if (!id(mbu_job_err).empty()) { fail("Download fehlgeschlagen (" + id(mbu_job_err) + ")"); return; }
+            ESP_LOGI("b2500_mbu", "Image geladen: %u Bytes", (unsigned) id(mbu_job_len));
+            st = DL;
+            return;
+          case DL_WAIT:
+            if (millis() - t0 > 3000) st = DL;   // Image liegt schon in der OTA-Partition, kein WLAN noetig
+            return;
+          case DL: {
+            // ---- Image in der OTA-Partition pruefen
+            const uint32_t MAXLEN = APP_OFF + MAX_APP;
+            static uint8_t buf[1024];
+            uint32_t len = 0;
+            if (auto_resume) {
+              status("Pruefe gespeichertes Image");
+              len = APP_OFF + id(mbu_size);
+              if (id(mbu_size) == 0 || id(mbu_size) > MAX_APP) { fail("Kein gespeichertes Image nach Neustart"); return; }
+            } else {
+              len = id(mbu_job_len);          // vom Worker in die OTA-Partition geladen
+            }
+            // ---- Pruefen
+            if (len <= APP_OFF + 0x1000) { fail("Kein komplettes Image (" + to_string(len) + " Bytes, erwartet Bootloader+App)"); return; }
+            uint32_t asz = len - APP_OFF;
+            if (asz % 128) { fail("App-Groesse kein Vielfaches von 128 Bytes"); return; }
+            uint32_t vt[2]; esp_partition_read(part, APP_OFF, vt, 8);
+            if ((vt[0] & 0xFFF00000) != 0x20000000 || vt[1] < 0x08007800 || vt[1] >= 0x08000000 + APP_OFF + MAX_APP || !(vt[1] & 1)) {
+              fail("Keine gueltige App-Vektortabelle bei 0x7800 (falsche Datei?)"); return;
+            }
+            uint32_t sum = 0; std::string types; std::string win;
+            for (uint32_t o = 0; o < len; o += sizeof(buf)) {
+              uint32_t n = std::min<uint32_t>(sizeof(buf), len - o);
+              esp_partition_read(part, o, buf, n);
+              for (uint32_t i = 0; i < n; i++) {
+                if (o + i >= APP_OFF) sum += buf[i];
+                win.push_back((char) buf[i]); if (win.size() > 5) win.erase(0, 1);   // Geraetetyp-Strings "HMx-n"
+                if (win.size() == 5 && win[0]=='H' && win[1]=='M' && win[2]>='A' && win[2]<='Z' && win[3]=='-' && win[4]>='0' && win[4]<='9'
+                    && types.find(win) == std::string::npos) types += win + " ";
+              }
+              App.feed_wdt();
+            }
+            sum = ~sum;
+            nblk = asz / 128;
+            ESP_LOGI("b2500_mbu", "App %u Bytes (%u Bloecke), ~sum=%08x, Typen im Image: %s", (unsigned) asz, (unsigned) nblk, (unsigned) sum, types.c_str());
+            std::string dev = id(b2500_dev_type).state;
+            if (auto_resume) {               // nach dem Bootloader-Neustart: muss dasselbe Image sein
+              if (asz != id(mbu_size) || sum != id(mbu_sum)) { fail("Image nach Neustart anders als vorher geprueft"); return; }
+              t0 = millis(); st = OPEN; status("Warte auf Bootloader");
+              return;
+            }
+            id(mbu_size) = asz; id(mbu_sum) = sum;
+            if (dev.empty()) {               // Host antwortet nicht als App (z.B. wartet schon im Bootloader) -> direkt flashen
+              if (types.find(model) == std::string::npos) { fail("Image enthält kein " + model + " (falsche Datei?)"); return; }
+              ESP_LOGW("b2500_mbu", "Geraetetyp unbekannt (Host evtl. im Bootloader) -> Typpruefung uebersprungen");
+              id(mbu_phase) = 1; id(sw_mb_ota).turn_on(); global_preferences->sync();
+              id(mbu_app_seen) = false; t0 = millis(); st = OPEN; status("Warte auf Bootloader");
+              return;
+            }
+            if (types.find(dev) == std::string::npos) { fail("Image passt nicht zum Gerät " + dev + " (Image: " + types + ")"); return; }
+            st = ENTER;
+            return;
+          }
+          case ENTER:
+            // Phase + Schalter muessen den Strom-Reset ueberleben. Globals landen erst im naechsten Loop-Durchlauf
+            // der globals-Komponente im Preferences-Puffer -> erst warten, dann sync, dann 0x2b.
+            id(mbu_phase) = 1; id(mbu_result) = 0;
+            id(sw_mb_ota).turn_on();
+            t0 = millis(); st = ENTER_SAVE; status("Speichere Update-Zustand");
+            return;
+          case ENTER_SAVE: {
+            if (millis() - t0 < 3000) return;   // globals speichern per update() (Intervall ~1 s)
+            if (!global_preferences->sync()) { fail("Update-Zustand nicht speicherbar (Flash)"); return; }
+            const uint8_t p[2] = {0x2b, 0x01};
+            tx(0x23, p, 2);
+            t0 = millis(); st = WAIT_RB; status("Host startet Bootloader");
+            return;
+          }
+          case WAIT_RB:                      // normal: ESP wird hier stromlos -> geht nach Neustart bei DL_WAIT weiter
+            if (got(0x2b) && !id(mbu_rx_pl).empty() && id(mbu_rx_pl)[0] == 0) { fail("App hat den Update-Modus abgelehnt (0x2b Status 0)"); return; }
+            if (millis() - t0 > 60000) { fail("Kein Neustart in den Bootloader innerhalb 60 s (App reagiert nicht auf 0x2b)"); return; }
+            if (millis() - tsend > 10000) {  // App hat den Frame evtl. verpasst -> wiederholen
+              ESP_LOGW("b2500_mbu", "Kein Neustart nach 0x2b -> erneut senden");
+              const uint8_t p[2] = {0x2b, 0x01}; tx(0x23, p, 2);
+            }
+            return;
+          case OPEN: {
+            if (auto_resume && id(mbu_app_seen)) { fail("Host läuft wieder als App - Bootloader-Fenster verpasst, nichts geschrieben"); return; }
+            if (got(0x3a)) {
+              if (!id(mbu_rx_pl).empty() && id(mbu_rx_pl)[0] == 1) {
+                ESP_LOGI("b2500_mbu", "Bootloader im OTA-Modus 2 (bleibt bis zum erfolgreichen Update)");
+                attempt = 0; st = INIT; return;
+              }
+            }
+            if (millis() - t0 > 280000) { fail("Bootloader bestaetigt den OTA-Modus nicht (0x3a ohne Antwort)"); return; }
+            if (millis() - tsend > 2000) { const uint8_t p[2] = {0x00, 0x02}; tx(0x3a, p, 2); }
+            return;
+          }
+          case INIT: {
+            if (attempt >= 5) {
+              fail("Nach 5 Versuchen nicht akzeptiert - Host wartet im Bootloader, Update erneut starten");
+              return;
+            }
+            attempt++;
+            uint8_t p[8]; le32(p, id(mbu_size)); le32(p + 4, id(mbu_sum));
+            nblk = id(mbu_size) / 128;
+            tx(0x50, p, 8); st = WAIT_INIT;
+            status("Initialisiere (Versuch " + to_string(attempt) + ")");
+            return;
+          }
+          case WAIT_INIT:
+            if (got(0x50)) {
+              auto &pl = id(mbu_rx_pl);
+              if (pl.size() >= 2 && pl[0] == 'O' && pl[1] == 'K') { blk = 0; st = WRITE; status("Schreibe"); }
+              else {
+                char h[16] = ""; for (size_t i = 0; i < pl.size() && i < 4; i++) sprintf(h + 2 * i, "%02x", pl[i]);
+                fail(std::string("Bootloader lehnt INIT ab (Status ") + h + ")");
+              }
+            } else if (millis() - tsend > 5000) st = INIT;
+            return;
+          case WRITE: {
+            uint8_t p[132]; le32(p, blk * 128);
+            esp_partition_read(part, APP_OFF + blk * 128, p + 4, 128);
+            tx(0x51, p, sizeof(p)); st = WAIT_W;
+            return;
+          }
+          case WAIT_W:
+            if (got(0x51)) {
+              blk++;
+              if (blk % 13 == 0 || blk == nblk) id(mbu_progress).publish_state(100.0f * blk / nblk);
+              st = (blk >= nblk) ? DONE : WRITE;
+            } else if (millis() - tsend > 4000) {
+              ESP_LOGW("b2500_mbu", "Keine Antwort auf Block %u -> neu ab INIT", (unsigned) blk);
+              id(mbu_error).publish_state("Block " + to_string(blk) + " ohne Antwort, Wiederholung");
+              st = INIT;
+            }
+            return;
+          case DONE:                         // Zustand "DONE gesendet" sichern: der Host startet danach sofort neu
+            id(mbu_phase) = 2; t0 = millis(); st = DONE_SAVE; status("Pruefe Image");
+            return;
+          case DONE_SAVE:
+            if (millis() - t0 < 3000) return;
+            global_preferences->sync();
+            tx(0x52, nullptr, 0); st = WAIT_DONE;
+            return;
+          case VERIFY_APP: {
+            const std::string &v = id(b2500_fw_version).state;
+            if (!v.empty() && !id(b2500_dev_type).state.empty()) {
+              id(mbu_error).publish_state("-");
+              status("Erfolgreich abgeschlossen (" + id(b2500_dev_type).state + " FW " + v + ")");
+              st = IDLE; return;
+            }
+            if (millis() - t0 > 240000) { fail("Neue Firmware meldet sich nicht (Host evtl. noch im Bootloader - Update erneut starten)"); return; }
+            return;
+          }
+          case WAIT_DONE:
+            if (got(0x52)) {
+              if (!id(mbu_rx_pl).empty() && id(mbu_rx_pl)[0] == 1) {
+                ESP_LOGI("b2500_mbu", "Image akzeptiert - Host startet neue Firmware");
+                id(mbu_phase) = 0; id(mbu_result) = 0;
+                id(sw_mb_ota).turn_off();
+                t0 = millis(); st = VERIFY_APP;
+                status("Abgeschlossen - warte auf neue Firmware");
+              } else {
+                id(mbu_error).publish_state("Bootloader hat Pruefsumme abgelehnt, Wiederholung");
+                id(mbu_phase) = 1; st = INIT;
+              }
+            } else if (millis() - tsend > 20000) { id(mbu_phase) = 1; st = INIT; }
+            return;
+          }
+
+  # Passthrough-Regelung: Ausgang = PV - Offset (80..Max W), darunter Ausgang aus.
+  # Asymmetrisch: runter sofort (ab 5 W, Akku soll nie einspringen), hoch erst ab 15 W (gegen Flattern).
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (!id(sw_passthrough).state) return;
+          float pv = id(b2500_pv_total).state;
+          if (std::isnan(pv)) return;
+          static uint32_t last_send = 0;
+          const int MIN_W = 80, HYST_W = 20;
+          int want = (int) pv - (int) id(num_pt_offset).state;
+          int last = id(pt_last);
+          int target;
+          if (last > 0) target = (want < MIN_W) ? 0 : want;               // laeuft: erst unter 80 W abschalten
+          else          target = (want < MIN_W + HYST_W) ? 0 : want;      // aus: erst ab 100 W einschalten
+          if (target > 0) {
+            int mx = (int) id(num_pt_max).state;
+            if (target > mx) target = mx;
+            target = (target / 5) * 5;                                    // auf 5 W abrunden
+            if (target < MIN_W) target = MIN_W;
+          }
+          bool send = (last < 0)
+                   || ((target == 0) != (last == 0))
+                   || (target < last && last - target >= 5)
+                   || (target > last && target - last >= 15)
+                   || (millis() - last_send > 300000);                    // alle 5 min auffrischen
+          if (!send) return;
+          last_send = millis();
+          ESP_LOGI("b2500_pt", "PV=%.0f W -> Ausgang %d W", pv, target);
+          id(send_pt)->execute(target);
+
   - interval: 2ms
     then:
       - lambda: |-
@@ -862,12 +1555,12 @@ interval:
 
           // Topic unbekannt (z.B. nach ESP-Neustart): Host zum MQTT-Reconnect bewegen -> er sendet QMTSUB
           static uint32_t last_mqtt_kick = 0;
-          if (ble_ready && !id(mqtt_ready) && cert_remaining == 0 && millis() - last_mqtt_kick > 30000) {
+          if (ble_ready && !id(mqtt_ready) && cert_remaining == 0 && !id(sw_mb_ota).state && millis() - last_mqtt_kick > 30000) {
             last_mqtt_kick = millis();
             send_reply("\r\n+QMTSTAT: 0,1\r\n");
           }
 
-          if (ble_ready && cert_remaining == 0) {
+          if (ble_ready && cert_remaining == 0 && !id(sw_mb_ota).state) {
             if (!ble_connected) {
               if (millis() - last_poll > 5000) {
                 last_poll = millis();
@@ -894,6 +1587,13 @@ interval:
             }
           }
 
+          // Mainboard-OTA: einen gepufferten Frame pro Durchlauf schreiben, aber nicht mitten in eine Host-Zeile
+          if (id(sw_mb_ota).state && !id(ota_txq).empty() && line.empty() && !id(b2500_uart).available()) {
+            auto f = id(ota_txq).front(); id(ota_txq).erase(id(ota_txq).begin());
+            id(b2500_uart).write_array(f.data(), f.size());
+            ESP_LOGI("b2500_ota", "tx len=%u type=%02x", (unsigned) f.size(), f.size() > 2 ? f[2] : 0);
+          }
+
           while (id(b2500_uart).available()) {
             uint8_t c;
             id(b2500_uart).read_byte(&c);
@@ -917,6 +1617,12 @@ interval:
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) { line.clear(); continue; }
             ESP_LOGD("b2500_rx", "%s", line.c_str());
+            if (id(sw_mb_ota).state) {
+              static const char* APP_ONLY[] = {"QISEND","QHTTP","QMT","QSSL","QIOPEN","QSTAST","QGETIP","TRANMODE"};
+              for (auto k : APP_ONLY) if (line.find(k) != std::string::npos) { id(mbu_app_seen) = true; break; }
+              if (line.rfind("AT+QBLEGATTSNTFY=ff02,", 0) != 0) ESP_LOGI("b2500_ota", "at %s", line.c_str());
+              else ESP_LOGI("b2500_ota", "ntfy len=%u", (unsigned) line.size());
+            }
 
             if (line.rfind("AT+QSSLCERT=", 0) == 0) {
               int commas = 0; for (char ch : line) if (ch == ',') commas++;
@@ -1032,6 +1738,17 @@ interval:
                   for (auto ch : b) ascii += (ch >= 32 && ch < 127) ? (char)ch : '.';
                   uint8_t cmd = (b.size() > 3) ? b[3] : 0;
                   ESP_LOGD("b2500_dump", "cmd=0x%02x len=%u ascii=[%s]", cmd, (unsigned)b.size(), ascii.c_str());
+                  // Bootloader-/OTA-Antworten (Format 73 lenHi lenLo cmd ...) bzw. alles im OTA-Betrieb loggen
+                  if (id(sw_mb_ota).state || (b.size() > 3 && b[0] == 0x73 && b[2] != 0x23))
+                    ESP_LOGI("b2500_ota", "rx %s", hex.c_str());
+
+                  // Mainboard-Update: Antwort merken. App: 73 len 23 cmd pl xor | Bootloader: 73 lenH lenL cmd 00 pl xor
+                  if (id(sw_mb_ota).state && b.size() >= 5 && b[0] == 0x73) {
+                    id(mbu_rx_cmd) = b[3];
+                    size_t st = (b[1] == 0) ? 5 : 4;
+                    id(mbu_rx_pl).assign(b.begin() + std::min(st, b.size() - 1), b.end() - 1);
+                    id(mbu_rx_new) = true;
+                  }
 
                   if (b.size() < 6 || b[0] != 0x73 || b[2] != 0x23) { line.clear(); continue; }
                   auto u16 = [&](size_t i) -> uint16_t { return (uint16_t)b[i] | ((uint16_t)b[i+1] << 8); };
@@ -1123,6 +1840,10 @@ interval:
                   else if (cmd == 0x13 && b.size() >= 50) {
                     id(b2500_adaptive_mode).publish_state(b[4] != 0);
                     if (b.size() > 26) id(b2500_smartmeter_connected).publish_state(b[26] != 0);
+                    if (id(sw_passthrough).state && b[4] != 0)
+                      ESP_LOGW("b2500_pt", "Adaptive Mode (Smart Meter) aktiv: Timer werden ignoriert, Passthrough wirkungslos");
+                    // Waehrend Passthrough meldet das Geraet den Passthrough-Timer zurueck -> eigenen Plan NICHT ueberschreiben
+                    if (!id(sw_passthrough).state) {
                     const int toff[5] = {5, 12, 19, 43, 50};
                     datetime::TimeEntity* starts[5] = {id(t1_start),id(t2_start),id(t3_start),id(t4_start),id(t5_start)};
                     datetime::TimeEntity* ends[5]   = {id(t1_end),id(t2_end),id(t3_end),id(t4_end),id(t5_end)};
@@ -1149,6 +1870,7 @@ interval:
                     id(t_sync) = false;
                     id(t_known) = true;
                     id(b2500_timers).publish_state(summary);
+                    }   // !passthrough
                   }
                 }
               }
