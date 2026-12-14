@@ -81,21 +81,21 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 | | |
 |---|---|
 | Discharge Depth | `cd=19` / BLE `0x0B` |
-| Charging Mode | *Fully Charge Then Discharge* / *Simultaneous Charging/Discharging* / *PV2 Passthrough* (V1) |
+| Charging Mode | *Fully Charge Then Discharge* / *Simultaneous Charging/Discharging* / *PV2 Passthrough* (V1) / *PV Passthrough (Battery Idle)* (V2, see below) |
 | Time Period 1–5 | Enabled, Start Time, End Time, Output Value (`cd=20` / BLE `0x12`) |
 | Surplus Feed-in | `0x35` |
 | Sync Time | button (`0x14`) |
 | Restart | button — reboots the battery (BLE `0x25`) |
 | Use Flash Commands | switch (persistent vs. volatile) |
-| Passthrough Mode | switch + *Passthrough Max Power*, *Passthrough Offset*; sensor *Passthrough Setpoint* (V2 only) |
+| Charging Mode → *PV Passthrough (Battery Idle)* | passthrough mode, tuned via *Passthrough Max Power*, *Passthrough Offset*; sensor *Passthrough Setpoint* (V2 only) |
 | **V1 only (HMB)** | Output 1/2 Enabled, Discharge Threshold (V1) — hidden by default, enable with `v1_internal: "false"`; commands are only sent when a V1 device is detected |
 
 ### Passthrough mode
 
 > **Experimental** — not yet verified on real hardware.
 
-The B2500 has no setting for "use PV directly and leave the battery alone". *Passthrough Mode*
-emulates it on the ESP: every 5 s it sets the output to
+The B2500 has no setting for "use PV directly and leave the battery alone". Selecting
+*Charging Mode* → *PV Passthrough (Battery Idle)* emulates it on the ESP: every 5 s it sets the output to
 
 `output = Total Input Power − Passthrough Offset`, capped at *Passthrough Max Power*.
 
@@ -109,10 +109,10 @@ above the output still charges it.
 - Your own timer plan is kept: while passthrough is on, timer edits are stored but not sent.
   Turning passthrough off restores your plan. After an ESP or battery reboot passthrough is off
   and the battery runs its stored plan again.
-- Requirements: V2 device, *Charging Mode* = *Simultaneous Charging/Discharging*, adaptive
+- Requirements: V2 device (the battery is switched to *Simultaneous* mode automatically), adaptive
   (smart meter) mode off (it overrides timers), and the MQTT path ready (≈ 15 min after a battery
-  reboot, see [Limitations](#limitations)). The switch turns itself back off and logs why if a
-  requirement is missing.
+  reboot, see [Limitations](#limitations)). If a requirement is missing, *Charging Mode* keeps its
+  previous value and the reason is logged.
 - *Passthrough Offset* (default 15 W) covers conversion losses and control lag. If you still see
   small battery discharge, increase it.
 - V1 (HMB) has a native *PV2 Passthrough* charging mode; this feature is disabled there.

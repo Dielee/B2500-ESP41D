@@ -240,6 +240,10 @@ globals:
     restore_value: no
     initial_value: 'false'
   # Passthrough: zuletzt gesendeter Ausgangs-Sollwert (-1 = noch nichts gesendet, 0 = Ausgang aus)
+  - id: pt_since                       # millis() beim Einschalten von Passthrough (Schonfrist fuer md-Umschaltung)
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
   - id: pt_last
     type: int
     restore_value: no
@@ -602,15 +606,30 @@ select:
   - platform: template
     name: "Charging Mode"               # CMD_LOAD_FIRST_ENABLED (0x0D), bit0
     id: sel_charge_mode
-    optimistic: true
+    optimistic: false                   # Anzeige setzt set_action / 0x03-Parser selbst
     options:
       - "Fully Charge Then Discharge"       # = LoadFirst (md=1)
       - "${charge_mode_0}"                   # md=0: V2 Simultaneous / V1 PV2 Passthrough
+      - "PV Passthrough (Battery Idle)"      # nur V2: ESP-Regelung (md=0 + Ausgang folgt PV), siehe sw_passthrough
     set_action:
       - lambda: |-
+          bool pt = (x == "PV Passthrough (Battery Idle)");
           int md = (x == "Fully Charge Then Discharge") ? 1 : 0;   // nur dieser Modus -> md=1
+          if (!pt && id(sw_passthrough).state) id(sw_passthrough).turn_off();
+          if (pt) {
+            id(sw_passthrough).turn_on();                          // prueft Voraussetzungen (V2, Timer, MQTT)
+            if (!id(sw_passthrough).state) {                       // nicht moeglich -> alte Anzeige behalten
+              id(sel_charge_mode).publish_state(id(sel_charge_mode).current_option());
+              return;
+            }
+            if (std::string(id(sel_charge_mode).current_option()) != "Fully Charge Then Discharge") {
+              id(sel_charge_mode).publish_state(x);                // md ist schon 0 -> nichts senden
+              return;
+            }
+          }
           if (id(sw_use_flash).state) id(send_byte)->execute(0x0D, md);              // BLE, Flash
           else id(send_mqtt)->execute("cd=17,md=" + to_string(md));                  // MQTT, ohne Flash
+          id(sel_charge_mode).publish_state(x);
 
 switch:
   # --- Nur V1 (HMB): Ausgaenge einzeln schaltbar. Bei V2 ignoriert der Host 0x0E (nur Anzeige). ---
@@ -670,10 +689,12 @@ switch:
 
   # Passthrough (nur V2/HMJ): Ausgang folgt der PV-Leistung -> Akku wird nie entladen, PV-Ueberschuss laedt.
   # Regelt fluechtig ueber cd=20 (kein Flash). Nach Neustart immer aus (Geraet faellt auf seinen Timer-Plan zurueck).
+  # Wird ueber "Charging Mode" = "PV Passthrough (Battery Idle)" bedient (intern).
   - platform: template
     name: "Passthrough Mode"
     id: sw_passthrough
-    optimistic: true
+    internal: true
+    optimistic: false                   # Zustand setzen die Aktionen selbst (Voraussetzungen koennen scheitern)
     restore_mode: ALWAYS_OFF
     icon: mdi:solar-power-variant
     turn_on_action:
@@ -687,13 +708,14 @@ switch:
                      id(t_known) ? "bekannt" : "unbekannt", id(mqtt_ready) ? "bereit" : "nicht bereit");
             id(sw_passthrough).publish_state(false); return;
           }
-          if (id(sel_charge_mode).state == "Fully Charge Then Discharge")
-            ESP_LOGW("b2500_pt", "Charging Mode 'Fully Charge Then Discharge': Ausgang erst bei vollem Akku. Fuer Passthrough '${charge_mode_0}' waehlen.");
           id(pt_last) = -1;   // naechster Regelzyklus sendet sofort
+          id(pt_since) = millis();
+          id(sw_passthrough).publish_state(true);
           ESP_LOGI("b2500_pt", "Passthrough AN");
     turn_off_action:
       - lambda: |-
           id(pt_last) = -1;
+          id(sw_passthrough).publish_state(false);
           id(pt_setpoint).publish_state(NAN);
           ESP_LOGI("b2500_pt", "Passthrough AUS -> eigenen Timer-Plan wiederherstellen");
           id(send_timers)->execute();
@@ -1765,7 +1787,14 @@ interval:
                     id(b2500_p2).publish_state(u16(8));
                     id(b2500_pv_total).publish_state(u16(6) + u16(8));
                     id(b2500_soc).publish_state(u16(10) / 10.0f);   // Rohwert in 0,1 % (wie tomquist)
-                    id(sel_charge_mode).publish_state((b[13] & 0x01) ? "Fully Charge Then Discharge" : "${charge_mode_0}");
+                    if (id(sw_passthrough).state && (b[13] & 0x01) && millis() - id(pt_since) > 30000) {    // Modus extern auf md=1 geaendert -> Passthrough aus
+                      ESP_LOGW("b2500_pt", "Geraet meldet 'Fully Charge Then Discharge' -> Passthrough aus");
+                      id(sw_passthrough).turn_off();
+                    }
+                    { const char *cm = id(sw_passthrough).state ? "PV Passthrough (Battery Idle)"
+                                     : (b[13] & 0x01) ? "Fully Charge Then Discharge"
+                                     : "${charge_mode_0}";
+                      if (std::string(id(sel_charge_mode).current_option()) != cm) id(sel_charge_mode).publish_state(cm); }
                     id(sw_out1).publish_state(b[14] & 0x01);           // Anzeige Ausgang-Freigabe (V1 schaltbar)
                     id(sw_out2).publish_state((b[14] >> 1) & 0x01);
                     id(b2500_out1_active).publish_state(b[16] != 0);
