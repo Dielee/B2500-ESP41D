@@ -81,13 +81,13 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 | | |
 |---|---|
 | Discharge Depth | `cd=19` / BLE `0x0B` |
-| Charging Mode | *Fully Charge Then Discharge* / *Simultaneous Charging/Discharging* / *PV2 Passthrough* (V1) / *PV Passthrough (Battery Idle)* (V2, see below) |
+| Charging Mode | *Fully Charge Then Discharge* / *Simultaneous Charging/Discharging* / *PV2 Passthrough* (V1) / *PV Passthrough* (V2, see below) |
 | Time Period 1–5 | Enabled, Start Time, End Time, Output Value (`cd=20` / BLE `0x12`) |
 | Surplus Feed-in | `0x35` |
 | Sync Time | button (`0x14`) |
 | Restart | button — reboots the battery (BLE `0x25`) |
 | Use Flash Commands | switch (persistent vs. volatile) |
-| Charging Mode → *PV Passthrough (Battery Idle)* | passthrough mode, tuned via *Passthrough Max Power*, *Passthrough Offset*; sensor *Passthrough Setpoint* (V2 only) |
+| Charging Mode → *PV Passthrough* | passthrough mode, tuned via *Passthrough Max Power*, *Passthrough Offset*; sensor *Passthrough Setpoint* (V2 only) |
 | **V1 only (HMB)** | Output 1/2 Enabled, Discharge Threshold (V1) — hidden by default, enable with `v1_internal: "false"`; commands are only sent when a V1 device is detected |
 
 ### Passthrough mode
@@ -95,7 +95,7 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 > **Experimental** — not yet verified on real hardware.
 
 The B2500 has no setting for "use PV directly and leave the battery alone". Selecting
-*Charging Mode* → *PV Passthrough (Battery Idle)* emulates it on the ESP: every 5 s it sets the output to
+*Charging Mode* → *PV Passthrough* emulates it on the ESP: every 5 s it sets the output to
 
 `output = Total Input Power − Passthrough Offset`, capped at *Passthrough Max Power*.
 

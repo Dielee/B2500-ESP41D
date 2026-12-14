@@ -610,10 +610,10 @@ select:
     options:
       - "Fully Charge Then Discharge"       # = LoadFirst (md=1)
       - "${charge_mode_0}"                   # md=0: V2 Simultaneous / V1 PV2 Passthrough
-      - "PV Passthrough (Battery Idle)"      # nur V2: ESP-Regelung (md=0 + Ausgang folgt PV), siehe sw_passthrough
+      - "PV Passthrough"      # nur V2: ESP-Regelung (md=0 + Ausgang folgt PV), siehe sw_passthrough
     set_action:
       - lambda: |-
-          bool pt = (x == "PV Passthrough (Battery Idle)");
+          bool pt = (x == "PV Passthrough");
           int md = (x == "Fully Charge Then Discharge") ? 1 : 0;   // nur dieser Modus -> md=1
           if (!pt && id(sw_passthrough).state) id(sw_passthrough).turn_off();
           if (pt) {
@@ -689,7 +689,7 @@ switch:
 
   # Passthrough (nur V2/HMJ): Ausgang folgt der PV-Leistung -> Akku wird nie entladen, PV-Ueberschuss laedt.
   # Regelt fluechtig ueber cd=20 (kein Flash). Nach Neustart immer aus (Geraet faellt auf seinen Timer-Plan zurueck).
-  # Wird ueber "Charging Mode" = "PV Passthrough (Battery Idle)" bedient (intern).
+  # Wird ueber "Charging Mode" = "PV Passthrough" bedient (intern).
   - platform: template
     name: "Passthrough Mode"
     id: sw_passthrough
@@ -1791,7 +1791,7 @@ interval:
                       ESP_LOGW("b2500_pt", "Geraet meldet 'Fully Charge Then Discharge' -> Passthrough aus");
                       id(sw_passthrough).turn_off();
                     }
-                    { const char *cm = id(sw_passthrough).state ? "PV Passthrough (Battery Idle)"
+                    { const char *cm = id(sw_passthrough).state ? "PV Passthrough"
                                      : (b[13] & 0x01) ? "Fully Charge Then Discharge"
                                      : "${charge_mode_0}";
                       if (std::string(id(sel_charge_mode).current_option()) != cm) id(sel_charge_mode).publish_state(cm); }
