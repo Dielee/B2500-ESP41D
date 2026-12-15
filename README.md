@@ -88,6 +88,7 @@ The protocol was reverse-engineered from the FC41D `.rbl` firmware and the main-
 | Restart | button — reboots the battery (BLE `0x25`) |
 | Use Flash Commands | switch (persistent vs. volatile) |
 | Charging Mode → *PV Passthrough* | passthrough mode, tuned via *Passthrough Max Power*, *Passthrough Offset*; sensor *Passthrough Setpoint* (V2 only) |
+| Mainboard Firmware / Mainboard Update Freigabe / Mainboard Update starten | firmware update of the battery's main MCU — see [Mainboard firmware update](#mainboard-firmware-update); leave alone in normal operation |
 | **V1 only (HMB)** | Output 1/2 Enabled, Discharge Threshold (V1) — hidden by default, enable with `v1_internal: "false"`; commands are only sent when a V1 device is detected |
 
 ### Passthrough mode
@@ -130,7 +131,10 @@ The ESP can flash the battery's main MCU itself, using the vendor bootloader pro
    - *Archiv: neueste / vorherige / aelteste Version* → images for your exact device type from
      [sphings79/marstek-firmware-archiv](https://github.com/sphings79/marstek-firmware-archiv)
      (list refreshed daily, shown in *Mainboard Firmware verfuegbar*)
-2. Turn on *Mainboard Update Freigabe* (valid for one start), press *Mainboard Update starten*.
+2. Turn on *Mainboard Update Freigabe*, then press *Mainboard Update starten*.
+   *Freigabe* (arm) is a safety catch against accidental starts: without it the button only
+   aborts with *Freigabe-Schalter ist aus*. It is valid for exactly one start and turns itself
+   off afterwards and after every ESP reboot.
 3. Watch *Mainboard Update Status* / *Progress*; *Mainboard Update Abbruchgrund* shows why an
    update was aborted.
 
@@ -274,8 +278,9 @@ uart:
   is online while BLE polling keeps running in parallel. Nothing leaves your network.
 - **The MQTT path needs time after an ESP reboot.** The battery only reconnects on its own
   cycle, so for up to ~15 minutes calibration/CT values stay *unknown* and no-flash control
-  changes (Discharge Depth, Charging Mode, Time Periods) are dropped (logged as
-  `MQTT noch nicht bereit`). Turn on *Use Flash Commands* if you need to change settings
+  changes (Discharge Depth, Charging Mode, Time Periods, PV Passthrough) are rejected: the
+  binary sensor *MQTT Control Ready* is off, the control jumps back to the device's value and the log
+  says `Steuerung noch nicht bereit`. Turn on *Use Flash Commands* if you need to change settings
   right away. BLE data (power, SoC, cells), Surplus Feed-in, Sync Time and Restart work
   immediately.
 - **Smart-meter power values are unverified** — the author's unit has no CT attached (all

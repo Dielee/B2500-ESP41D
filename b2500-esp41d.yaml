@@ -152,6 +152,10 @@ globals:
   - id: mqtt_topic
     type: std::string
     restore_value: no
+  - id: ctl_revert                     # Befehl wegen fehlendem MQTT verworfen -> Anzeige auf Geraetestand zuruecksetzen
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   - id: mqtt_ready
     type: bool
     restore_value: no
@@ -406,70 +410,70 @@ datetime:
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_sh)[0]=x.hour; id(t_sm)[0]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_sh)[0]=x.hour; id(t_sm)[0]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 1 End Time"
     id: t1_end
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_eh)[0]=x.hour; id(t_em)[0]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_eh)[0]=x.hour; id(t_em)[0]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 2 Start Time"
     id: t2_start
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_sh)[1]=x.hour; id(t_sm)[1]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_sh)[1]=x.hour; id(t_sm)[1]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 2 End Time"
     id: t2_end
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_eh)[1]=x.hour; id(t_em)[1]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_eh)[1]=x.hour; id(t_em)[1]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 3 Start Time"
     id: t3_start
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_sh)[2]=x.hour; id(t_sm)[2]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_sh)[2]=x.hour; id(t_sm)[2]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 3 End Time"
     id: t3_end
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_eh)[2]=x.hour; id(t_em)[2]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_eh)[2]=x.hour; id(t_em)[2]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 4 Start Time"
     id: t4_start
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_sh)[3]=x.hour; id(t_sm)[3]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_sh)[3]=x.hour; id(t_sm)[3]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 4 End Time"
     id: t4_end
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_eh)[3]=x.hour; id(t_em)[3]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_eh)[3]=x.hour; id(t_em)[3]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 5 Start Time"
     id: t5_start
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_sh)[4]=x.hour; id(t_sm)[4]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_sh)[4]=x.hour; id(t_sm)[4]=x.minute; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 5 End Time"
     id: t5_end
     type: time
     optimistic: true
     set_action:
-      - lambda: 'if (id(t_sync)) return; id(t_eh)[4]=x.hour; id(t_em)[4]=x.minute; id(send_timers)->execute();'
+      - lambda: 'if (id(t_sync)) return; if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_eh)[4]=x.hour; id(t_em)[4]=x.minute; id(send_timers)->execute();'
 
 number:
   # --- Nur V1 (HMB): Entladeschwelle setzbar (0x0C). Bei V2 nur der Sensor "Battery Output Threshold". ---
@@ -499,6 +503,7 @@ number:
     optimistic: true
     set_action:
       - lambda: |-
+          if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; }   // 0x03-Poll stellt Anzeige zurueck
           if (id(sw_use_flash).state) id(send_byte)->execute(0x0B, (int) x);          // BLE, Flash
           else id(send_mqtt)->execute("cd=19,md=" + to_string((int) x));              // MQTT, ohne Flash
 
@@ -541,7 +546,7 @@ number:
     device_class: power
     optimistic: true
     set_action:
-      - lambda: 'id(t_pw)[0]=(uint16_t)x; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_pw)[0]=(uint16_t)x; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 2 Output Value"
     id: t2_pow
@@ -552,7 +557,7 @@ number:
     device_class: power
     optimistic: true
     set_action:
-      - lambda: 'id(t_pw)[1]=(uint16_t)x; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_pw)[1]=(uint16_t)x; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 3 Output Value"
     id: t3_pow
@@ -563,7 +568,7 @@ number:
     device_class: power
     optimistic: true
     set_action:
-      - lambda: 'id(t_pw)[2]=(uint16_t)x; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_pw)[2]=(uint16_t)x; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 4 Output Value"
     id: t4_pow
@@ -574,7 +579,7 @@ number:
     device_class: power
     optimistic: true
     set_action:
-      - lambda: 'id(t_pw)[3]=(uint16_t)x; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_pw)[3]=(uint16_t)x; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 5 Output Value"
     id: t5_pow
@@ -585,7 +590,7 @@ number:
     device_class: power
     optimistic: true
     set_action:
-      - lambda: 'id(t_pw)[4]=(uint16_t)x; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_pw)[4]=(uint16_t)x; id(send_timers)->execute();'
 
 select:
   # Mainboard-Firmware: wird beim Start passend zum gemeldeten Geraetetyp aufgeloest.
@@ -614,6 +619,7 @@ select:
     set_action:
       - lambda: |-
           bool pt = (x == "PV Passthrough");
+          if (!pt && !id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; }   // Anzeige bleibt (nicht optimistisch)
           int md = (x == "Fully Charge Then Discharge") ? 1 : 0;   // nur dieser Modus -> md=1
           if (!pt && id(sw_passthrough).state) id(sw_passthrough).turn_off();
           if (pt) {
@@ -673,6 +679,7 @@ switch:
   - platform: template
     name: "Mainboard OTA"
     id: sw_mb_ota
+    disabled_by_default: true           # nur fuer Updater/tools/mb_ota.py, nie von Hand noetig
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF   # muss den Strom-Reset des FC41D-Steckplatzes (Bootloader-Start) ueberstehen
     entity_category: config
@@ -734,41 +741,41 @@ switch:
     id: t1_en
     optimistic: true
     turn_on_action:
-      - lambda: 'id(t_en)[0]=true;  id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[0]=true;  id(send_timers)->execute();'
     turn_off_action:
-      - lambda: 'id(t_en)[0]=false; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[0]=false; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 2 Enabled"
     id: t2_en
     optimistic: true
     turn_on_action:
-      - lambda: 'id(t_en)[1]=true;  id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[1]=true;  id(send_timers)->execute();'
     turn_off_action:
-      - lambda: 'id(t_en)[1]=false; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[1]=false; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 3 Enabled"
     id: t3_en
     optimistic: true
     turn_on_action:
-      - lambda: 'id(t_en)[2]=true;  id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[2]=true;  id(send_timers)->execute();'
     turn_off_action:
-      - lambda: 'id(t_en)[2]=false; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[2]=false; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 4 Enabled"
     id: t4_en
     optimistic: true
     turn_on_action:
-      - lambda: 'id(t_en)[3]=true;  id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[3]=true;  id(send_timers)->execute();'
     turn_off_action:
-      - lambda: 'id(t_en)[3]=false; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[3]=false; id(send_timers)->execute();'
   - platform: template
     name: "Time Period 5 Enabled"
     id: t5_en
     optimistic: true
     turn_on_action:
-      - lambda: 'id(t_en)[4]=true;  id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[4]=true;  id(send_timers)->execute();'
     turn_off_action:
-      - lambda: 'id(t_en)[4]=false; id(send_timers)->execute();'
+      - lambda: 'if (!id(sw_use_flash).state && !id(mqtt_ready)) { id(ctl_revert) = true; return; } id(t_en)[4]=false; id(send_timers)->execute();'
 
 button:
   - platform: template
@@ -1012,6 +1019,13 @@ sensor:
   - { platform: template, name: "Cell Voltage Host 14", id: b2500_cell_14, unit_of_measurement: "V", device_class: voltage, accuracy_decimals: 3 }
 
 binary_sensor:
+  # Steuerung ueber den No-Flash-Weg (MQTT cd=17/19/20) erst ~15 min nach Speicher-Neustart moeglich.
+  # Solange aus: Timer, Charging Mode, Discharge Depth (ohne "Use Flash Commands") und PV Passthrough werden verworfen.
+  - platform: template
+    name: "MQTT Control Ready"
+    id: bs_ctl_ready
+    icon: mdi:remote
+    lambda: 'return id(mqtt_ready) || id(sw_use_flash).state;'
   - platform: template
     name: "Input 1 Charging"
     id: b2500_in1_active
@@ -1099,6 +1113,28 @@ interval:
             ESP_LOGW("b2500_ota", "10 min ohne OTA-Frame -> Mainboard OTA aus");
             id(sw_mb_ota).turn_off();
           }
+
+  # Verworfene Steuerbefehle (MQTT nicht bereit): Timer-Anzeige auf den gespeicherten Stand zuruecksetzen.
+  # (Charging Mode / Discharge Depth setzt der 0x03-Poll im Sekundentakt selbst zurueck.)
+  - interval: 300ms
+    then:
+      - lambda: |-
+          if (!id(ctl_revert)) return;
+          id(ctl_revert) = false;
+          ESP_LOGW("b2500_ctl", "Steuerung noch nicht bereit (MQTT ~15 min nach Speicher-Neustart) - Befehl verworfen");
+          if (!id(t_known)) return;
+          datetime::TimeEntity* starts[5] = {id(t1_start),id(t2_start),id(t3_start),id(t4_start),id(t5_start)};
+          datetime::TimeEntity* ends[5]   = {id(t1_end),id(t2_end),id(t3_end),id(t4_end),id(t5_end)};
+          number::Number* pows[5] = {id(t1_pow),id(t2_pow),id(t3_pow),id(t4_pow),id(t5_pow)};
+          switch_::Switch* ens[5] = {id(t1_en),id(t2_en),id(t3_en),id(t4_en),id(t5_en)};
+          id(t_sync) = true;
+          for (int t = 0; t < 5; t++) {
+            ens[t]->publish_state(id(t_en)[t]);
+            pows[t]->publish_state(id(t_pw)[t]);
+            { auto c = starts[t]->make_call(); c.set_hour(id(t_sh)[t]); c.set_minute(id(t_sm)[t]); c.set_second(0); c.perform(); }
+            { auto c = ends[t]->make_call();   c.set_hour(id(t_eh)[t]); c.set_minute(id(t_em)[t]); c.set_second(0); c.perform(); }
+          }
+          id(t_sync) = false;
 
   # Archiv-Liste: einmal sobald der Geraetetyp bekannt ist, danach taeglich
   - interval: 60s
